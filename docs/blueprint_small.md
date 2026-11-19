@@ -76,7 +76,38 @@ Caveats:
 - This estimate assumes the medium tree is **3× slower per iteration**. The Phase 3 calibration
   run measures the real figure.
 
-### Price (not yet verified)
+### Price (console figure, 2026-11-19)
+
+The user read about **2.10/hr for C2D in the console**. That is more than twice the third-party
+snapshot below. Two things to confirm:
+- whether 2.10 is SGD or USD;
+- whether it is the Spot provisioning price, since spot is usually 60–90% below on-demand.
+
+Budget for the main run: about 130 SGD (≈ 100 USD).
+
+| Assumption | Hours | Iterations (medium tree, ×3 cost, 56 vCPU) |
+|---|---|---|
+| 2.10 SGD/hr | ~62 h | ~9.9e10 |
+| 2.10 USD/hr | ~48 h | ~7.7e10 |
+
+Iterations per infoset-action on the medium tree:
+
+| Assumption | B = 200 (93M IA) | B = 300 (140M IA) | B = 500 (233M IA) |
+|---|---|---|---|
+| 2.10 SGD/hr | ~1,060 | ~710 | ~425 |
+| 2.10 USD/hr | ~825 | ~550 | ~330 |
+
+**Revised recommendation at this price:** the medium tree with **B = 300** postflop buckets
+(140M infoset-actions, 1.7 GB). That stays near the ~640 iterations per infoset-action that
+worked locally. Drop to B = 200 if the price turns out to be USD.
+
+The strategy needs under 2 GB, so the cheapest shape that works is fine. Compare cost per
+vCPU-hour in the console across:
+- `c2d-highcpu-56`;
+- `t2d-standard-60` (one physical core per vCPU, which suits CPU-bound MCCFR);
+- `n2d-highcpu-96`.
+
+### Earlier third-party price (superseded)
 
 A Holori snapshot gives **c2d-highmem-56 spot in us-central1 at $0.9073/hr** (on-demand $3.4292/hr).
 No spot price was found for N2D-96.
