@@ -49,3 +49,6 @@ pybind11_add_module(_pk cpp/bindings/pk_module.cpp)
 target_link_libraries(_pk PRIVATE pk_engine)
 set_target_properties(_pk PROPERTIES
   LIBRARY_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/python/poker_agent)
+
+add_executable(pk_train cpp/tools/train.cpp)
+target_link_libraries(pk_train PRIVATE pk_cfr)

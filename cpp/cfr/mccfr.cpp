@@ -176,14 +176,21 @@ std::vector<std::string> MccfrTrainer::rng_states() const {
 
 void MccfrTrainer::restore(uint64_t iteration, uint64_t discounts,
                            const std::vector<std::string>& rng_states) {
-  if (rng_states.size() != rngs_.size()) throw std::runtime_error("thread count mismatch");
+  iteration_ = iteration;
+  discounts_ = discounts;
+  if (rng_states.size() != rngs_.size()) {
+    // Different thread count: continue with fresh, deterministic streams.
+    std::seed_seq seq{cfg_.seed, iteration};
+    std::vector<uint64_t> seeds(rngs_.size());
+    seq.generate(seeds.begin(), seeds.end());
+    for (size_t i = 0; i < rngs_.size(); ++i) rngs_[i].seed(seeds[i]);
+    return;
+  }
   for (size_t i = 0; i < rngs_.size(); ++i) {
     std::istringstream ss(rng_states[i]);
     ss >> rngs_[i];
     if (!ss) throw std::runtime_error("bad rng state");
   }
-  iteration_ = iteration;
-  discounts_ = discounts;
 }
 
 }  // namespace pk
