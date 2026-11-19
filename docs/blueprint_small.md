@@ -132,6 +132,8 @@ Iterations per infoset-action is a convergence measure. The 2-hour small run rea
 
 ## Recommendation (input to the GCP plan)
 
+- **Superseded by the console price above:** use B = 300 (or B = 200 if the price is in USD).
+  The 500-bucket reasoning below assumed $0.91/hr.
 - **Configuration:** the medium betting tree with **500 postflop buckets per street**.
   - That gives 233M infoset-actions (2.8 GB) and about 770 iterations per infoset-action for
     about 100 USD, a bit more than the small run that converged usefully.
