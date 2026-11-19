@@ -66,3 +66,25 @@ Ten times the buckets cost about the same wall time as `small`: assignment isn't
 | Flop | 500 | 0 | 147 | 9,708 |
 | Turn | 500 | 0 | 1,951 | 191,798 |
 | River | 500 | 0 | 42,157 | 2,770,973 |
+
+## `medium1000` (2026-11-19), used for the main GCP run
+
+Command: `pk_build_abstraction --name medium1000 --k 169,1000,1000,1000 --threads 14`.
+
+- Output: 499 MB.
+- Staged to `gs://$BUCKET/abstraction/medium1000/`.
+
+| Step | Finished at (wall clock) |
+|---|---|
+| River EHS table | 14.6 min |
+| Flop buckets (all fitted, EMD) | 21.7 min |
+| Turn buckets (2M sample, EMD) | 28.9 min |
+| River buckets (2M sample, OCHS / L2) | 46.9 min |
+| **Total** | **46.9 min**, peak RSS **653 MB** |
+
+| Street | k | Empty buckets | Smallest | Largest |
+|---|---|---|---|---|
+| Preflop | 169 | 0 | lossless | lossless |
+| Flop | 1000 | 0 | 99 | 5,275 |
+| Turn | 1000 | 0 | 637 | 149,746 |
+| River | 1000 | 0 | 12,317 | 2,468,622 |
