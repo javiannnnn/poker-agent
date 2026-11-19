@@ -34,3 +34,25 @@ unit at `Nice=10`).
 Preemption cost: each preemption loses up to one checkpoint interval of work. The main run
 uses 15-minute checkpoints, so at most 15 minutes per preemption; a save pauses training for
 a few seconds every 15 minutes.
+
+## Main run `medium1000-v1` (started 2026-11-19 18:30 local)
+
+Setup:
+- `medium` tree × `medium1000` abstraction: 465,722,641 infoset-actions, 5.59 GB.
+- 56 threads, same `TRAIN_FLAGS` as the calibration, 15-min checkpoints, `MAX_HOURS=110`.
+- Source `16371d4`.
+
+| Checkpoint | Iteration | Average it/s | Non-finite |
+|---|---|---|---|
+| 15 min | 953,206,762 | 1.05M | 0 |
+| 30 min | 2,107,827,279 | 1.16M | 0 |
+
+### Cloud watcher (`pk-watch`, e2-micro, from `e7f2553`)
+
+- It replaces the laptop watcher from 18:52, and reports through the serial console.
+- **Drill at 11:01 UTC:**
+  - `gcloud compute instances stop pk-train` right after the 30-min checkpoint;
+  - the VM was `TERMINATED` at 11:02:01;
+  - `pk-watch` logged `started` at 11:03:08;
+  - `pk-train` was `RUNNING` at 11:03:43.
+- So the custom role (`compute.instances.get/start/stop`) is enough, and Private Google Access works.
