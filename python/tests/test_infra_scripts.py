@@ -6,7 +6,8 @@ from pathlib import Path
 import pytest
 
 INFRA = Path(__file__).resolve().parents[2] / "infra"
-SCRIPTS = ["preflight.sh", "stage.sh", "create_vm.sh", "startup.sh", "fetch_result.sh", "teardown.sh"]
+SCRIPTS = ["preflight.sh", "stage.sh", "create_vm.sh", "startup.sh", "fetch_result.sh", "teardown.sh",
+           "create_watcher.sh", "watch_startup.sh", "delete_watcher.sh"]
 
 FAKE_GCLOUD = r"""#!/usr/bin/env bash
 echo "$*" >> "$FAKE_LOG"
@@ -19,6 +20,7 @@ case "$args" in
     echo " {\"metric\": \"PREEMPTIBLE_CPUS\", \"limit\": ${FAKE_PREEMPT:-0}, \"usage\": 0}]}" ;;
   *" storage ls "*) [ -n "${FAKE_LS_OK:-}" ] && exit 0; exit 1 ;;
   *" storage buckets describe "*) exit 0 ;;
+  *" iam service-accounts describe "*|*" iam roles describe "*) [ -n "${FAKE_IAM_EXISTS:-}" ] && exit 0; exit 1 ;;
   *" storage objects describe "*) echo "${FAKE_SIZE:-10}" ;;
   *" storage cp "*)
     dst="${@: -1}"
@@ -182,3 +184,64 @@ def test_startup_builds_native_and_appends_train_flags():
 
 def test_training_unit_runs_niced_so_ssh_stays_responsive():
     assert "-p Nice=10" in (INFRA / "startup.sh").read_text()
+
+
+# --- cloud watcher VM (create_watcher.sh) ---------------------------------------------------
+
+def test_create_watcher_makes_private_e2_micro_with_own_service_account(env):
+    repo, sha = git_repo(env["tmp"])
+    env["FAKE_LS_OK"] = "1"
+    r = sh(env, "create_watcher.sh", cwd=repo)
+    assert r.returncode == 0, r.stderr
+    create = [l for l in log(env).splitlines() if "instances create pk-watch" in l][0]
+    for flag in ("--machine-type=e2-micro", "--no-address", "--zone=us-central1-a",
+                 "--service-account=pk-watcher@p.iam.gserviceaccount.com", "--scopes=cloud-platform",
+                 "--boot-disk-type=pd-standard", f"pk-src-sha={sha}", "startup-script="):
+        assert flag in create, flag
+    assert "--provisioning-model=SPOT" not in create  # the watcher must not be preemptible
+
+
+def test_create_watcher_role_can_only_get_start_stop(env):
+    repo, _ = git_repo(env["tmp"])
+    env["FAKE_LS_OK"] = "1"
+    assert sh(env, "create_watcher.sh", cwd=repo).returncode == 0
+    role = [l for l in log(env).splitlines() if "iam roles create" in l][0]
+    perms = role.split("--permissions=", 1)[1].split()[0].split(",")
+    assert set(perms) == {"compute.instances.get", "compute.instances.start", "compute.instances.stop"}
+
+
+def test_create_watcher_enables_private_google_access_and_uploads_config(env):
+    repo, _ = git_repo(env["tmp"])
+    env["FAKE_LS_OK"] = "1"
+    assert sh(env, "create_watcher.sh", cwd=repo).returncode == 0
+    text = log(env)
+    assert "subnets update default --region=us-central1 --enable-private-ip-google-access" in text
+    assert "gs://b/watch/config.env" in text
+    assert "roles/storage.objectViewer" in text
+
+
+def test_create_watcher_refuses_existing_instance(env):
+    repo, _ = git_repo(env["tmp"])
+    env["FAKE_LS_OK"] = env["FAKE_INSTANCE_EXISTS"] = "1"
+    assert sh(env, "create_watcher.sh", cwd=repo).returncode != 0
+    assert "instances create" not in log(env)
+
+
+def test_create_watcher_requires_staged_source(env):
+    repo, _ = git_repo(env["tmp"])
+    assert sh(env, "create_watcher.sh", cwd=repo).returncode != 0
+    assert "instances create" not in log(env)
+
+
+def test_watch_startup_restarts_on_failure_and_logs_to_console():
+    text = (INFRA / "watch_startup.sh").read_text()
+    assert "Restart=on-failure" in text
+    assert "StandardOutput=journal+console" in text
+    assert "poker_agent.cloud_watch" in text
+
+
+def test_delete_watcher_only_deletes_the_watcher(env):
+    r = sh(env, "delete_watcher.sh", stdin="yes\n")
+    assert r.returncode == 0, r.stderr
+    deletes = [l for l in log(env).splitlines() if " delete " in f" {l} "]
+    assert deletes and all("pk-watch" in l and "pk-train" not in l for l in deletes)

@@ -46,3 +46,19 @@ Run everything from the repo root in WSL, with the venv active and `gcloud` auth
   finished run, delete `gs://$BUCKET/runs/$RUN/DONE`.
 - **Budget alerts:** set them in Billing (25/50/75/90%) as a backstop. These scripts never
   change billing or quota.
+
+## Cloud watcher (instead of the laptop watcher)
+
+`bash infra/create_watcher.sh` (after `stage.sh`) creates `pk-watch`:
+- **Machine:** an `e2-micro` in the always-free tier (us-central1, standard disk ≤ 30 GB). It
+  has no public IP and reaches Google APIs through Private Google Access, which the script
+  enables on the `default` subnet.
+- **What it runs:** `cloud_watch` as the systemd unit `pk-watch`, with the config copied to
+  `gs://$BUCKET/watch/config.env`. It restarts on a crash and exits cleanly when the run is
+  `DONE` or `ERROR`.
+- **Permissions:** its service account `pk-watcher` has a custom role allowing only
+  `compute.instances.get/start/stop`, plus read access to the bucket.
+- **Logs:** it writes its status lines to the serial console:
+  `gcloud compute instances get-serial-port-output pk-watch --zone=$ZONE | grep cloud_watch`.
+- **Laptop watcher:** stop it once `pk-watch` is running. Two watchers are harmless but redundant.
+- **Removal:** `bash infra/delete_watcher.sh` deletes the VM; the service account and role stay.
