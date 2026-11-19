@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Runs as root on every boot of the training VM. Idempotent: never resets the ledger or
+# starts over when a checkpoint exists.
+set -euo pipefail
+md() { curl -fs -H Metadata-Flavor:Google "http://metadata.google.internal/computeMetadata/v1/instance/attributes/$1"; }
+BUCKET="$(md pk-bucket)"; RUN="$(md pk-run)"; ABS="$(md pk-abs)"; BETTING="$(md pk-betting)"
+THREADS="$(md pk-threads)"; MAX_HOURS="$(md pk-max-hours)"; SHA="$(md pk-src-sha)"
+TRAIN_FLAGS="$(md pk-train-flags || true)"
+STATE=/var/lib/pk
+mkdir -p "$STATE" /etc/pk /data
+if [ ! -f "$STATE/deps" ]; then
+  apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -yq build-essential cmake ninja-build python3-dev
+  command -v gcloud >/dev/null || snap install google-cloud-cli --classic
+  touch "$STATE/deps"
+fi
+SRC="/opt/pk/src-$SHA"
+if [ ! -x "$SRC/build/pk_train" ]; then
+  rm -rf "$SRC" && mkdir -p "$SRC"
+  gcloud storage cp "gs://$BUCKET/src/src-$SHA.tar.gz" /tmp/src.tar.gz
+  tar -xzf /tmp/src.tar.gz -C "$SRC"
+  cmake -S "$SRC" -B "$SRC/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DPK_NATIVE=ON
+  cmake --build "$SRC/build" --target pk_train
+fi
+ABSD="/data/abstraction/$ABS"
+if [ ! -f "$ABSD/meta.json" ]; then
+  mkdir -p "$ABSD"
+  gcloud storage cp -r "gs://$BUCKET/abstraction/$ABS/*" "$ABSD/"
+fi
+OUT="/data/runs/$RUN"
+mkdir -p "$OUT"
+if [ ! -f "$OUT/ledger.json" ]; then  # fresh disk: recover the run from GCS if it exists
+  for f in ledger.json checkpoint.bin; do
+    gcloud storage cp "gs://$BUCKET/runs/$RUN/$f" "$OUT/" 2>/dev/null || true
+  done
+fi
+cat > /etc/pk/run.env <<EOV
+TRAIN_CMD="$SRC/build/pk_train --name $RUN --abstraction $ABSD --betting $BETTING --threads $THREADS --checkpoint-minutes 15 --out $OUT $TRAIN_FLAGS"
+OUT_DIR=$OUT
+GCS_PREFIX=gs://$BUCKET/runs/$RUN
+MAX_HOURS=$MAX_HOURS
+EOV
+systemctl reset-failed pk-train 2>/dev/null || true
+# KillMode=mixed: on shutdown/preemption only cloud_run gets SIGTERM; it forwards it to pk_train.
+# Nice=10: 56 busy threads otherwise starve sshd (SSH banner timeouts in calibration).
+systemd-run --unit pk-train -p KillMode=mixed -p TimeoutStopSec=28 -p Nice=10 --setenv=PYTHONPATH="$SRC/python" \
+  python3 -m poker_agent.cloud_run --config /etc/pk/run.env

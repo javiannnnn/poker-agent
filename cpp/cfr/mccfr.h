@@ -15,6 +15,15 @@ struct MccfrConfig {
   int threads = 1;
   uint64_t discount_every = 1'000'000;  // 0 disables linear discounting
   uint64_t discount_until = 50'000'000;
+  // Regret-based pruning (Brown & Sandholm): from iteration prune_after, a fraction prune_prob
+  // of iterations skip the traverser's actions whose regret is below prune_threshold and that
+  // regret matching plays with probability 0. Terminal children are never skipped.
+  uint64_t prune_after = UINT64_MAX;  // never
+  float prune_threshold = -3e8f;
+  double prune_prob = 0.95;
+  // Average-strategy updates happen on a random 1/strategy_every of iterations, weighted by
+  // strategy_every (unbiased; fewer contended writes). 1 = every iteration.
+  uint32_t strategy_every = 1;
 };
 
 // External-sampling MCCFR with linear discounting. Info set = (node, bucket of the
@@ -49,7 +58,12 @@ class MccfrTrainer {
   const MccfrConfig& config() const { return cfg_; }
 
  private:
-  double traverse(uint32_t n, int traverser, const Deal& deal, std::mt19937_64& rng);
+  struct Pass {
+    int traverser;
+    bool prune;
+    double strategy_weight;  // 0 = no average-strategy update this iteration
+  };
+  double traverse(uint32_t n, const Pass& pass, const Deal& deal, std::mt19937_64& rng);
   void regret_matching(size_t base, int num_actions, double* out) const;
   void run_chunk(uint64_t count);
   void discount();

@@ -6,3 +6,4 @@ logs/
 .venv/
 build/
 .superpowers/
+infra/config.env

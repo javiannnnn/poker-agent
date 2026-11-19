@@ -121,3 +121,35 @@ Iterations per infoset-action is a convergence measure. The 2-hour small run rea
     Switch to it only if the console shows a lower cost per iteration.
 - **Calibration:** run 1 hour (about 1 USD) on the target VM first. Re-derive iterations per
   dollar from the measured rate before starting the main run.
+
+## Training speedups A/B (2026-11-19)
+
+Setup:
+- Same `small` tree and abstraction, 14 threads, 30 minutes from scratch, seed 1.
+- Tuned run: native build (`PK_NATIVE`) + `--prune-after 50000000 --prune-threshold -1e7 --strategy-every 8`.
+
+| Run | Iterations in 30 min | Average it/s |
+|---|---|---|
+| Baseline (`small-v1`, first 30 min) | 527M | 292k |
+| Native build only (3-min sample) | — | 322k (+10%) |
+| Native + pruning + sampled strategy updates | 1,454M | 807k (2.8×) |
+
+Pruning starts at 50M iterations, so the tuned run speeds up over time: 633k it/s average at
+15 min, 807k by 30 min.
+
+The pruning threshold was chosen from `small-v1`'s regrets. Pluribus's -3e8 (same chip units)
+would prune under 6% of actions; -1e7 prunes about 31%.
+
+Strength, 2 × 100,000 mirrored deals each:
+
+| Tuned (30 min) vs | Seed A | Seed B | Combined |
+|---|---|---|---|
+| Baseline at 30 min (`small-v1-30min`) | +1.29 ± 4.43 | −0.58 ± 4.42 | about +0.4 ± 3.1 |
+| Baseline at 2 h (`small-v1`) | −2.04 ± 4.41 | +1.33 ± 4.47 | about −0.4 ± 3.1 |
+
+Reading:
+- The tuned 30-minute blueprint is indistinguishable from the 2-hour baseline, so no strength
+  loss is detectable.
+- Matches can't resolve differences under about 3 bb/100, and the 30-minute vs 2-hour baseline
+  gap is only about 4.6, so this can't measure the gain precisely.
+- The speedups are adopted for the GCP run (`TRAIN_FLAGS`).

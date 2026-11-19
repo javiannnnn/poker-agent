@@ -11,6 +11,12 @@ endif()
 string(REPLACE "-DNDEBUG" "" CMAKE_CXX_FLAGS_RELWITHDEBINFO "${CMAKE_CXX_FLAGS_RELWITHDEBINFO}")
 string(REPLACE "-DNDEBUG" "" CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE}")
 add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Wall> $<$<COMPILE_LANGUAGE:CXX>:-Wextra>)
+# For the training VM: tune for the build machine's CPU. Binaries then only run on CPUs
+# like it, so this stays off for local/dev builds.
+option(PK_NATIVE "Optimise with -O3 -march=native" OFF)
+if(PK_NATIVE)
+  add_compile_options(-O3 -march=native)
+endif()
 find_package(OpenMP REQUIRED)
 
 include(FetchContent)

@@ -1,6 +1,7 @@
 // pk_train --name NAME --abstraction DIR --betting PRESET [--threads N] [--seed S]
 //          (--iterations N | --minutes M) [--checkpoint-minutes 30] [--out DIR] [--resume]
 //          [--discount-every N] [--discount-until N]
+//          [--prune-after N] [--prune-threshold R] [--prune-prob P] [--strategy-every K]
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
@@ -69,6 +70,11 @@ int main(int argc, char** argv) {
     if (opt.count("seed")) cfg.seed = std::stoull(opt["seed"]);
     if (opt.count("discount-every")) cfg.discount_every = std::stoull(opt["discount-every"]);
     if (opt.count("discount-until")) cfg.discount_until = std::stoull(opt["discount-until"]);
+    if (opt.count("prune-after")) cfg.prune_after = std::stoull(opt["prune-after"]);
+    if (opt.count("prune-threshold")) cfg.prune_threshold = std::stof(opt["prune-threshold"]);
+    if (opt.count("prune-prob")) cfg.prune_prob = std::stod(opt["prune-prob"]);
+    if (opt.count("strategy-every")) cfg.strategy_every = static_cast<uint32_t>(std::stoul(opt["strategy-every"]));
+    if (cfg.strategy_every < 1) throw std::invalid_argument("--strategy-every must be >= 1");
     const double ckpt_minutes = opt.count("checkpoint-minutes") ? std::stod(opt["checkpoint-minutes"]) : 30;
     const char* home = std::getenv("HOME");
     const fs::path out = opt.count("out") ? fs::path(opt["out"])
@@ -82,7 +88,8 @@ int main(int argc, char** argv) {
     const pk::BettingTree tree = pk::BettingTree::build(pk::BettingAbstraction::preset(opt["betting"]));
     pk::MccfrTrainer trainer(tree, dealer, cfg);
     std::cout << "tree nodes " << tree.num_nodes() << ", infoset-actions " << trainer.num_infoset_actions()
-              << ", memory " << trainer.memory_bytes() / 1e9 << " GB, threads " << cfg.threads << std::endl;
+              << ", memory " << trainer.memory_bytes() / 1e9 << " GB, threads " << cfg.threads
+              << ", prune_after " << cfg.prune_after << ", strategy_every " << cfg.strategy_every << std::endl;
     if (resume) {
       const fs::path used = pk::load_latest(out, trainer, tree, meta);
       std::cout << "resumed at iteration " << trainer.iteration() << " from " << used << std::endl;

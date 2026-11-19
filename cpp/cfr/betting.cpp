@@ -17,6 +17,11 @@ BettingAbstraction BettingAbstraction::preset(std::string_view name) {
     ba.raise[0] = {1.0};
     for (int s = 1; s < 4; ++s) ba.first_bet[s] = {0.33, 0.75, 1.25}, ba.raise[s] = {1.0};
     ba.max_raises = {3, 2, 2, 2};
+  } else if (name == "medium") {
+    ba.first_bet[0] = {0.5, 1.0, 2.0};
+    ba.raise[0] = {0.75, 1.5};
+    for (int s = 1; s < 4; ++s) ba.first_bet[s] = {0.33, 0.66, 1.0, 1.5}, ba.raise[s] = {0.75, 1.5};
+    ba.max_raises = {4, 3, 3, 3};
   } else {
     throw std::invalid_argument("unknown betting preset: " + std::string(name));
   }
