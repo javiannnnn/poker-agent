@@ -40,3 +40,29 @@ Mean river EHS per bucket, sorted:
 - The spread of EHS within a bucket is small: median standard deviation 0.039, largest 0.060.
 - Some buckets have near-identical mean EHS (for example 0.143 and 0.143). That's expected: OCHS splits hands of equal overall strength by *which opponent hands* they beat.
 - The overall mean EHS is 0.503. It's slightly above 0.5 because isomorphism classes aren't weighted by how many raw deals they represent (see the Task 5 ruling).
+
+## `medium500` (2026-11-19)
+
+Command: `pk_build_abstraction --name medium500 --k 169,500,500,500 --threads 14`, built at
+commit `7a88414`.
+
+- Machine: same as `small` (WSL2, 14 threads).
+- Output: `~/.cache/poker_agent/abstraction/medium500/`, 499 MB, not in git.
+- Staged to `gs://$BUCKET/abstraction/medium500/` for the GCP run.
+
+| Step | Finished at (wall clock) | Notes |
+|---|---|---|
+| River EHS table | 17.3 min | |
+| Flop buckets (1,286,792 indices, all fitted, EMD) | 21.9 min | |
+| Turn buckets (13,960,050 indices, 2M sample, EMD) | 27.1 min | |
+| River buckets (123,156,254 indices, 2M sample, OCHS / L2) | 46.6 min | |
+| **Total** | **46.6 min** | peak RSS **653 MB** |
+
+Ten times the buckets cost about the same wall time as `small`: assignment isn't the bottleneck.
+
+| Street | k | Empty buckets | Smallest | Largest |
+|---|---|---|---|---|
+| Preflop | 169 | 0 | lossless | lossless |
+| Flop | 500 | 0 | 147 | 9,708 |
+| Turn | 500 | 0 | 1,951 | 191,798 |
+| River | 500 | 0 | 42,157 | 2,770,973 |
