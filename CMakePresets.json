@@ -1,0 +1,15 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "wsl",
+      "generator": "Ninja",
+      "binaryDir": "$env{HOME}/.cache/poker_agent/build",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo" }
+    }
+  ],
+  "buildPresets": [{ "name": "wsl", "configurePreset": "wsl" }],
+  "testPresets": [
+    { "name": "wsl", "configurePreset": "wsl", "output": { "outputOnFailure": true } }
+  ]
+}

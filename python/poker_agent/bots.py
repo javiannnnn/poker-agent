@@ -1,0 +1,86 @@
+"""Bot protocol and simple baseline bots."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Callable, Protocol
+
+from poker_agent import _pk
+
+
+@dataclass(frozen=True)
+class Observation:
+    seat: int  # 0 = big blind, 1 = small blind (engine Seat)
+    hole: list[int]
+    board: list[int]
+    state: _pk.HandState
+
+
+class Bot(Protocol):
+    name: str
+
+    def act(self, obs: Observation) -> str:
+        """Return a Slumbot incr token: "k", "c", "f" or "b<to>"."""
+        ...
+
+
+def seat_from_client_pos(client_pos: int) -> int:
+    """Slumbot client_pos -> engine seat. Believed 0 = big blind (verified in Task 8)."""
+    if client_pos not in (0, 1):
+        raise ValueError(f"unexpected client_pos {client_pos}")
+    return client_pos
+
+
+def passive(legal: dict) -> str:
+    return "k" if legal["check"] else "c"
+
+
+def pot_raise_to(state: _pk.HandState) -> int:
+    legal = state.legal()
+    street_max = state.street_committed(state.to_act()) + legal["call_amount"]
+    to = street_max + state.pot() + legal["call_amount"]
+    return max(legal["min_to"], min(to, legal["max_to"]))
+
+
+class CheckCallBot:
+    name = "checkcall"
+
+    def act(self, obs: Observation) -> str:
+        return passive(obs.state.legal())
+
+
+class PotBetBot:
+    name = "potbet"
+
+    def act(self, obs: Observation) -> str:
+        legal = obs.state.legal()
+        return f"b{pot_raise_to(obs.state)}" if legal["bet"] else passive(legal)
+
+
+class EquityBot:
+    """Raise pot with equity >= threshold, call when equity beats pot odds, else check/fold."""
+
+    name = "equity"
+
+    def __init__(self, threshold: float = 0.6, iters: int = 2000, seed: int = 0):
+        self.threshold = threshold
+        self.iters = iters
+        self._seed = seed
+
+    def act(self, obs: Observation) -> str:
+        self._seed += 1
+        legal = obs.state.legal()
+        equity = _pk.equity_vs_random(obs.hole, obs.board, self.iters, self._seed)
+        if equity >= self.threshold and legal["bet"]:
+            return f"b{pot_raise_to(obs.state)}"
+        if legal["check"]:
+            return "k"
+        call = legal["call_amount"]
+        return "c" if equity >= call / (obs.state.pot() + call) else "f"
+
+
+BOTS: dict[str, Callable[[], Bot]] = {
+    CheckCallBot.name: CheckCallBot,
+    PotBetBot.name: PotBetBot,
+    EquityBot.name: EquityBot,
+}

@@ -1,0 +1,8 @@
+*.so
+*.pyd
+__pycache__/
+*.egg-info/
+logs/
+.venv/
+build/
+.superpowers/

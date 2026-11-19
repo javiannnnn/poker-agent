@@ -1,0 +1,121 @@
+#include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
+
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "engine/cards.h"
+#include "engine/equity.h"
+#include "engine/eval.h"
+#include "engine/game.h"
+
+namespace py = pybind11;
+using namespace pk;
+
+namespace {
+
+std::vector<Card> to_cards(const std::vector<int>& ints) {
+  std::vector<Card> cards;
+  for (int c : ints) {
+    if (c < 0 || c >= kNumCards) throw py::value_error("card index out of range");
+    cards.push_back(static_cast<Card>(c));
+  }
+  return cards;
+}
+
+std::vector<int> to_ints(const std::vector<Card>& cards) {
+  return {cards.begin(), cards.end()};
+}
+
+void require_size(const std::vector<Card>& cards, size_t n, const char* what) {
+  if (cards.size() != n)
+    throw py::value_error(std::string(what) + " must have " + std::to_string(n) + " cards");
+}
+
+}  // namespace
+
+PYBIND11_MODULE(_pk, m) {
+  m.doc() = "C++ poker engine bindings";
+  m.def("version", [] { return "0.1.0"; });
+
+  m.def("parse_cards", [](const std::string& s) {
+    try {
+      return to_ints(parse_cards(s));
+    } catch (const std::invalid_argument& e) {
+      throw py::value_error(e.what());
+    }
+  });
+  m.def("card_str", [](int c) { return card_str(to_cards({c})[0]); });
+  m.def("eval7", [](const std::vector<int>& ints) {
+    auto cards = to_cards(ints);
+    require_size(cards, 7, "eval7 input");
+    return eval7(cards.data());
+  });
+  m.def("category", [](HandRank r) { return static_cast<int>(category(r)); });
+  m.def("equity_vs_random",
+        [](const std::vector<int>& hole, const std::vector<int>& board, int iters, uint64_t seed) {
+          auto h = to_cards(hole);
+          require_size(h, 2, "hole");
+          return equity_vs_random(h.data(), to_cards(board), iters, seed);
+        },
+        py::arg("hole"), py::arg("board"), py::arg("iters"), py::arg("seed"));
+
+  py::class_<HandState>(m, "HandState")
+      .def(py::init<>())
+      .def("apply",
+           [](HandState& st, const std::string& token) {
+             auto a = Action::parse(token);
+             if (!a) throw py::value_error("bad action token: " + token);
+             std::string err;
+             if (!st.apply(*a, &err)) throw py::value_error(err);
+           })
+      .def("legal",
+           [](const HandState& st) {
+             LegalActions la = st.legal();
+             py::dict d;
+             d["fold"] = la.fold;
+             d["check"] = la.check;
+             d["call"] = la.call;
+             d["call_amount"] = la.call_amount;
+             d["bet"] = la.bet;
+             d["min_to"] = la.min_to;
+             d["max_to"] = la.max_to;
+             return d;
+           })
+      .def("to_act", [](const HandState& st) { return static_cast<int>(st.to_act()); })
+      .def("street", &HandState::street)
+      .def("is_terminal", &HandState::is_terminal)
+      .def("ended_by_fold", &HandState::ended_by_fold)
+      .def("needs_runout", &HandState::needs_runout)
+      .def("pot", &HandState::pot)
+      .def("committed", [](const HandState& st, int s) { return st.committed(static_cast<Seat>(s)); })
+      .def("street_committed",
+           [](const HandState& st, int s) { return st.street_committed(static_cast<Seat>(s)); })
+      .def("action_string", &HandState::action_string)
+      .def("net_chips",
+           [](const HandState& st, int hero, const std::vector<int>& hero_hole,
+              const std::optional<std::vector<int>>& villain_hole,
+              const std::optional<std::vector<int>>& board) {
+             if (!st.is_terminal()) throw py::value_error("hand is not over");
+             if (hero != 0 && hero != 1) throw py::value_error("hero must be 0 or 1");
+             if (st.ended_by_fold())
+               return st.net_chips(static_cast<Seat>(hero), nullptr, nullptr, nullptr);
+             if (!villain_hole || !board) throw py::value_error("showdown needs all cards");
+             auto h = to_cards(hero_hole), v = to_cards(*villain_hole), b = to_cards(*board);
+             require_size(h, 2, "hero_hole");
+             require_size(v, 2, "villain_hole");
+             require_size(b, 5, "board");
+             return st.net_chips(static_cast<Seat>(hero), h.data(), v.data(), b.data());
+           },
+           py::arg("hero"), py::arg("hero_hole"), py::arg("villain_hole") = py::none(),
+           py::arg("board") = py::none());
+
+  m.def("parse_action_string", [](const std::string& s) {
+    std::string err;
+    auto st = parse_action_string(s, {}, &err);
+    if (!st) throw py::value_error(err);
+    return *st;
+  });
+}
