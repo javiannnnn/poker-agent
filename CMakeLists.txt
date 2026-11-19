@@ -34,10 +34,14 @@ target_link_libraries(pk_abstraction PUBLIC pk_engine OpenMP::OpenMP_CXX PRIVATE
 add_executable(pk_build_abstraction cpp/tools/build_abstraction.cpp)
 target_link_libraries(pk_build_abstraction PRIVATE pk_abstraction)
 
+file(GLOB PK_CFR_SOURCES CONFIGURE_DEPENDS cpp/cfr/*.cpp)
+add_library(pk_cfr STATIC ${PK_CFR_SOURCES})
+target_link_libraries(pk_cfr PUBLIC pk_abstraction)
+
 enable_testing()
 file(GLOB PK_TEST_SOURCES CONFIGURE_DEPENDS cpp/tests/*_test.cpp)
 add_executable(pk_tests ${PK_TEST_SOURCES})
-target_link_libraries(pk_tests PRIVATE pk_abstraction GTest::gtest_main)
+target_link_libraries(pk_tests PRIVATE pk_cfr GTest::gtest_main)
 include(GoogleTest)
 gtest_discover_tests(pk_tests DISCOVERY_TIMEOUT 60)
 
