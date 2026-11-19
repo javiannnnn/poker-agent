@@ -34,7 +34,6 @@ struct Node {
   int32_t contrib[2] = {0, 0};  // indexed by seat
   uint32_t first_child = 0;
   uint8_t num_actions = 0;
-  uint32_t infoset_offset = 0;  // assigned by the trainer
 };
 
 class BettingTree {
@@ -44,7 +43,6 @@ class BettingTree {
   static BettingTree from_nodes(std::vector<Node> nodes, std::vector<Action> actions);
 
   const Node& node(uint32_t n) const { return nodes_[n]; }
-  Node& mutable_node(uint32_t n) { return nodes_[n]; }
   uint32_t root() const { return 0; }
   size_t num_nodes() const { return nodes_.size(); }
   const Action& action(uint32_t n, int i) const { return actions_[nodes_[n].first_child + i]; }
