@@ -41,5 +41,6 @@ MAX_HOURS=$MAX_HOURS
 EOV
 systemctl reset-failed pk-train 2>/dev/null || true
 # KillMode=mixed: on shutdown/preemption only cloud_run gets SIGTERM; it forwards it to pk_train.
-systemd-run --unit pk-train -p KillMode=mixed -p TimeoutStopSec=28 --setenv=PYTHONPATH="$SRC/python" \
+# Nice=10: 56 busy threads otherwise starve sshd (SSH banner timeouts in calibration).
+systemd-run --unit pk-train -p KillMode=mixed -p TimeoutStopSec=28 -p Nice=10 --setenv=PYTHONPATH="$SRC/python" \
   python3 -m poker_agent.cloud_run --config /etc/pk/run.env

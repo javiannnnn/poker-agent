@@ -178,3 +178,7 @@ def test_startup_builds_native_and_appends_train_flags():
     text = (INFRA / "startup.sh").read_text()
     assert "-DPK_NATIVE=ON" in text
     assert "$TRAIN_FLAGS" in text.split("TRAIN_CMD=", 1)[1].splitlines()[0]
+
+
+def test_training_unit_runs_niced_so_ssh_stays_responsive():
+    assert "-p Nice=10" in (INFRA / "startup.sh").read_text()
