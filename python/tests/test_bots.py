@@ -1,47 +1,20 @@
-import random
-
 import pytest
 
 from poker_agent import _pk
 from poker_agent.bots import BOTS, CheckCallBot, EquityBot, Observation, PotBetBot
+
+from helpers import random_states
 
 HOLE = _pk.parse_cards("AsKd")
 FULL_BOARD = _pk.parse_cards("2c7h9dJsQh")
 BOARD_LEN = [0, 3, 4, 5]
 
 
-def random_legal_token(legal: dict, rng: random.Random) -> str:
-    options = []
-    if legal["fold"]:
-        options.append("f")
-    if legal["check"]:
-        options.append("k")
-    if legal["call"]:
-        options.append("c")
-    if legal["bet"]:
-        options.append(f"b{rng.randint(legal['min_to'], legal['max_to'])}")
-    return rng.choice(options)
-
-
-def random_states(n: int, seed: int = 0):
-    rng = random.Random(seed)
-    states = []
-    while len(states) < n:
-        st = _pk.HandState()
-        for _ in range(rng.randint(0, 8)):
-            if st.is_terminal():
-                break
-            st.apply(random_legal_token(st.legal(), rng))
-        if not st.is_terminal():
-            states.append(st)
-    return states
-
-
 def obs_for(st) -> Observation:
     return Observation(seat=st.to_act(), hole=HOLE, board=FULL_BOARD[: BOARD_LEN[st.street()]], state=st)
 
 
-@pytest.mark.parametrize("name", sorted(BOTS))
+@pytest.mark.parametrize("name", sorted(set(BOTS) - {"blueprint"}))
 def test_bot_always_returns_a_legal_token(name):
     bot = BOTS[name]()
     for st in random_states(500):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Callable, Protocol
 
@@ -79,8 +80,33 @@ class EquityBot:
         return "c" if equity >= call / (obs.state.pot() + call) else "f"
 
 
+class BlueprintBot:
+    """Plays a trained CFR blueprint (C++ BlueprintPolicy) in the real game."""
+
+    name = "blueprint"
+
+    def __init__(self, blueprint_dir: str, abstraction_dir: str, betting: str = "small",
+                 seed: int = 0):
+        self.policy = _pk.BlueprintPolicy(blueprint_dir, abstraction_dir, betting)
+        self._seed = seed
+
+    def act(self, obs: Observation) -> str:
+        self._seed += 1
+        return self.policy.act(obs.state, obs.hole, obs.board, self._seed)
+
+
+def blueprint_from_env() -> BlueprintBot:
+    """BlueprintBot configured by PK_BLUEPRINT_DIR, PK_ABSTRACTION_DIR, PK_BETTING."""
+    try:
+        bp, ab = os.environ["PK_BLUEPRINT_DIR"], os.environ["PK_ABSTRACTION_DIR"]
+    except KeyError as e:
+        raise RuntimeError(f"blueprint bot needs env var {e.args[0]}") from None
+    return BlueprintBot(bp, ab, os.environ.get("PK_BETTING", "small"))
+
+
 BOTS: dict[str, Callable[[], Bot]] = {
     CheckCallBot.name: CheckCallBot,
     PotBetBot.name: PotBetBot,
     EquityBot.name: EquityBot,
+    BlueprintBot.name: blueprint_from_env,
 }

@@ -7,6 +7,7 @@
 
 #include "abstraction/indexer.h"
 #include "abstraction/kmeans.h"
+#include "fake_abstraction.h"
 
 #include <limits>
 #include <random>
@@ -19,17 +20,10 @@ constexpr int kK[4] = {169, 7, 9, 11};
 const char* kFiles[4] = {nullptr, "flop.u16", "turn.u16", "river.u16"};
 
 void write_bucket_file(const fs::path& p, uint64_t n, int k, uint64_t truncate_to = UINT64_MAX) {
-  std::vector<uint16_t> v(std::min(n, truncate_to));
-  for (uint64_t i = 0; i < v.size(); ++i) v[i] = static_cast<uint16_t>(i % k);
-  std::ofstream f(p, std::ios::binary);
-  f.write(reinterpret_cast<const char*>(v.data()), static_cast<std::streamsize>(v.size() * 2));
+  test_support::write_fake_bucket_file(p, n, k, truncate_to);
 }
 
-void write_meta(const fs::path& dir, int k2) {
-  std::ofstream f(dir / "meta.json");
-  f << "{\"name\": \"synthetic\", \"k\": [169, 7, " << k2 << ", 11], \"version\": 1, "
-    << "\"seed\": 1, \"created\": \"test\"}\n";
-}
+void write_meta(const fs::path& dir, int k2) { test_support::write_fake_meta(dir, {169, 7, k2, 11}); }
 
 // One synthetic abstraction shared by the tests (writing ~300 MB is slow).
 const fs::path& synthetic_dir() {

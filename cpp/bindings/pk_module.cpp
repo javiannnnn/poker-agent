@@ -10,6 +10,10 @@
 #include "engine/equity.h"
 #include "engine/eval.h"
 #include "engine/game.h"
+#include "cfr/betting.h"
+#include "cfr/policy.h"
+
+#include <random>
 
 namespace py = pybind11;
 using namespace pk;
@@ -118,4 +122,37 @@ PYBIND11_MODULE(_pk, m) {
     if (!st) throw py::value_error(err);
     return *st;
   });
+
+  py::class_<BlueprintPolicy>(m, "BlueprintPolicy")
+      .def(py::init([](const std::string& blueprint_dir, const std::string& abstraction_dir,
+                       const std::string& betting) {
+             try {
+               return BlueprintPolicy::load(blueprint_dir, abstraction_dir,
+                                            BettingAbstraction::preset(betting));
+             } catch (const std::invalid_argument& e) {
+               throw py::value_error(e.what());
+             }
+           }),
+           py::arg("blueprint_dir"), py::arg("abstraction_dir"), py::arg("betting"))
+      .def("act",
+           [](const BlueprintPolicy& p, const HandState& st, const std::vector<int>& hole,
+              const std::vector<int>& board, uint64_t seed) {
+             auto h = to_cards(hole), b = to_cards(board);
+             require_size(h, 2, "hole");
+             std::mt19937_64 rng(seed);
+             return p.act(st, h.data(), b.empty() ? nullptr : b.data(), rng).str();
+           },
+           py::arg("state"), py::arg("hole"), py::arg("board"), py::arg("seed"))
+      .def("action_probs",
+           [](const BlueprintPolicy& p, const HandState& st, const std::vector<int>& hole,
+              const std::vector<int>& board, uint64_t seed) {
+             auto h = to_cards(hole), b = to_cards(board);
+             require_size(h, 2, "hole");
+             std::mt19937_64 rng(seed);
+             py::dict d;
+             for (const auto& [a, prob] : p.action_probs(st, h.data(), b.empty() ? nullptr : b.data(), rng))
+               d[py::str(a.str())] = prob;
+             return d;
+           },
+           py::arg("state"), py::arg("hole"), py::arg("board"), py::arg("seed"));
 }

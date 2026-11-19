@@ -46,7 +46,7 @@ include(GoogleTest)
 gtest_discover_tests(pk_tests DISCOVERY_TIMEOUT 60)
 
 pybind11_add_module(_pk cpp/bindings/pk_module.cpp)
-target_link_libraries(_pk PRIVATE pk_engine)
+target_link_libraries(_pk PRIVATE pk_cfr)
 set_target_properties(_pk PROPERTIES
   LIBRARY_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/python/poker_agent)
 
