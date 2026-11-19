@@ -90,7 +90,7 @@ TEST(Policy, OnTreeHistoriesLocateExactly) {
       ASSERT_TRUE(real.apply(tree.action(n, i)));
       n = tree.child(n, i);
     }
-    ASSERT_EQ(policy().locate(real, rng), n) << real.action_string();
+    ASSERT_EQ(policy().locate(real), n) << real.action_string();
   }
 }
 
@@ -105,7 +105,7 @@ TEST(Policy, ActIsAlwaysLegalForArbitraryHistories) {
       const int seat = static_cast<int>(real.to_act());
       const Card* hole = c + 2 * seat;
       const Card* board = kBoardLen[real.street()] ? c + 4 : nullptr;
-      auto probs = policy().action_probs(real, hole, board, rng);
+      auto probs = policy().action_probs(real, hole, board);
       double sum = 0;
       for (auto& [a, p] : probs) {
         HandState copy = real;
@@ -113,7 +113,7 @@ TEST(Policy, ActIsAlwaysLegalForArbitraryHistories) {
         sum += p;
       }
       ASSERT_NEAR(sum, 1.0, 1e-5);
-      if (policy().node(policy().locate(real, rng)).player == -1) ++fallbacks;
+      if (policy().node(policy().locate(real)).player == -1) ++fallbacks;
       const Action mine = policy().act(real, hole, board, rng);
       ASSERT_TRUE(HandState(real).apply(mine)) << real.action_string() << " + " << mine.str();
       ++checked;
@@ -122,4 +122,43 @@ TEST(Policy, ActIsAlwaysLegalForArbitraryHistories) {
   }
   std::cout << "policy decisions checked " << checked << ", terminal-node fallbacks " << fallbacks << "\n";
   EXPECT_GT(checked, 2000);
+}
+
+TEST(Policy, TranslationIsStableWithinAHand) {
+  std::mt19937_64 rng(11);
+  for (int t = 0; t < 1000; ++t) {
+    HandState real;
+    uint32_t prev = policy().locate(real);
+    while (!real.is_terminal()) {
+      real.apply(random_real_action(real, rng));
+      const uint32_t n = policy().locate(real);
+      ASSERT_EQ(policy().locate(real), n);  // same history, same node
+      const Node& p = policy().node(prev);
+      if (p.player != -1) {
+        ASSERT_GE(n, p.first_child) << real.action_string();
+        ASSERT_LT(n, p.first_child + p.num_actions) << real.action_string();
+      }
+      prev = n;
+    }
+  }
+}
+
+TEST(Policy, OverCapRaiseMapsToAllInNotCall) {
+  // tiny cap is 2: after b300b900 the SB re-raise to 3000 is over the cap.
+  HandState real = *parse_action_string("b300b900b3000");
+  const Node& n = policy().node(policy().locate(real));
+  ASSERT_EQ(n.player, 0);
+  EXPECT_EQ(n.street, 0);
+  bool has_fold = false;
+  for (const auto& [a, p] : policy().action_probs(real, parse_cards("7c2d").data(), nullptr))
+    has_fold |= a.kind == Action::Fold;
+  EXPECT_TRUE(has_fold);
+}
+
+TEST(Policy, ReleasesRegretsAfterLoading) {
+  CardAbstraction ca = CardAbstraction::load(fixture().abs_dir);
+  HunlDealer dealer = HunlDealer::from_abstraction(ca);
+  BettingTree tree = BettingTree::build(BettingAbstraction::preset("tiny"));
+  MccfrTrainer full(tree, dealer, MccfrConfig{});
+  EXPECT_EQ(policy().strategy_bytes(), full.memory_bytes() - full.num_infoset_actions() * sizeof(float));
 }

@@ -92,3 +92,51 @@ TEST(Checkpoint, DifferentThreadCountResumesWithReseededRng) {
   EXPECT_EQ(four.iteration(), 1000u);
   fs::remove(f);
 }
+
+TEST(Checkpoint, FailedLoadLeavesTrainerUntouched) {
+  BettingTree t = kuhn::build_tree();
+  kuhn::Dealer d;
+  MccfrTrainer a(t, d, cfg());
+  a.run(100);
+  const fs::path f = tmp("pk_ckpt_untouched.bin");
+  save_checkpoint(f, a, t, kMeta);
+  fs::resize_file(f, fs::file_size(f) - 4);
+  MccfrTrainer b(t, d, cfg());
+  b.run(300);
+  const auto regrets = b.regrets();
+  const auto sums = b.strategy_sums();
+  EXPECT_THROW(load_checkpoint(f, b, t, kMeta), std::runtime_error);
+  EXPECT_EQ(b.regrets(), regrets);
+  EXPECT_EQ(b.strategy_sums(), sums);
+  EXPECT_EQ(b.iteration(), 300u);
+  fs::remove(f);
+}
+
+TEST(Checkpoint, RotatingSaveKeepsPreviousAndLoadLatestFallsBack) {
+  BettingTree t = kuhn::build_tree();
+  kuhn::Dealer d;
+  const fs::path dir = tmp("pk_ckpt_rotate");
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+  MccfrTrainer tr(t, d, cfg());
+  tr.run(100);
+  save_rotating(dir, tr, t, kMeta);
+  tr.run(100);
+  save_rotating(dir, tr, t, kMeta);
+  EXPECT_TRUE(fs::exists(dir / "checkpoint.bin"));
+  EXPECT_TRUE(fs::exists(dir / "checkpoint.prev.bin"));
+
+  MccfrTrainer fresh(t, d, cfg());
+  EXPECT_EQ(load_latest(dir, fresh, t, kMeta), dir / "checkpoint.bin");
+  EXPECT_EQ(fresh.iteration(), 200u);
+
+  fs::resize_file(dir / "checkpoint.bin", 10);  // e.g. killed mid-write by an older binary
+  MccfrTrainer fallback(t, d, cfg());
+  EXPECT_EQ(load_latest(dir, fallback, t, kMeta), dir / "checkpoint.prev.bin");
+  EXPECT_EQ(fallback.iteration(), 100u);
+
+  fs::remove(dir / "checkpoint.prev.bin");
+  MccfrTrainer none(t, d, cfg());
+  EXPECT_THROW(load_latest(dir, none, t, kMeta), std::runtime_error);
+  fs::remove_all(dir);
+}

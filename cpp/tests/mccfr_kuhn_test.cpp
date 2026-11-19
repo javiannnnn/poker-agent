@@ -74,7 +74,7 @@ TEST(MccfrKuhn, LayoutAndMemory) {
   MccfrTrainer tr(t, d, kuhn_config(1));
   // 4 decision nodes x 3 buckets x 2 actions.
   EXPECT_EQ(tr.num_infoset_actions(), 24u);
-  EXPECT_EQ(tr.memory_bytes(), 24u * 8);
+  EXPECT_EQ(tr.memory_bytes(), 24u * (sizeof(float) + sizeof(double)));  // 12 bytes per infoset-action
 }
 
 TEST(MccfrKuhn, DiscountingCountsAndStops) {
@@ -99,4 +99,29 @@ TEST(MccfrKuhn, UntrainedStrategyIsExploitable) {
   RecordProperty("trained_exploitability", std::to_string(kuhn::exploitability(t, tr)));
   std::cout << "kuhn exploitability untrained " << e << " trained " << kuhn::exploitability(t, tr)
             << " value_p0 " << kuhn::value_p0(t, tr) << "\n";
+}
+
+TEST(MccfrKuhn, StrategySumsKeepPrecisionAtLargeMagnitude) {
+  BettingTree t = kuhn::build_tree();
+  kuhn::Dealer d;
+  MccfrConfig c = kuhn_config(1);
+  c.discount_every = 0;
+  MccfrTrainer tr(t, d, c);
+  for (auto& x : tr.strategy_sums()) x = 1e9;
+  const auto before = tr.average_strategy(0, 0);
+  tr.run(200000);
+  const auto after = tr.average_strategy(0, 0);
+  EXPECT_GT(std::fabs(after[0] - before[0]), 1e-6);
+}
+
+TEST(MccfrKuhn, ReleaseRegretsKeepsAverageStrategy) {
+  BettingTree t = kuhn::build_tree();
+  kuhn::Dealer d;
+  MccfrTrainer tr(t, d, kuhn_config(1));
+  tr.run(1000);
+  const auto avg = tr.average_strategy(4, 2);
+  const size_t full = tr.memory_bytes();
+  tr.release_regrets();
+  EXPECT_EQ(tr.memory_bytes(), full - tr.num_infoset_actions() * sizeof(float));
+  EXPECT_EQ(tr.average_strategy(4, 2), avg);
 }

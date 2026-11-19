@@ -41,10 +41,13 @@ std::vector<Action> abstract_actions(const HandState& st, const BettingAbstracti
   if (la.check) out.push_back({Action::Check});
   else if (la.call) out.push_back({Action::Call});
   const int s = st.street();
-  if (la.bet && raises_this_street < ba.max_raises[s]) {
-    const auto& fracs = raises_this_street == 0 ? ba.first_bet[s] : ba.raise[s];
+  if (la.bet) {
+    // At the raise cap only all-in remains, so over-cap real raises have a tree analogue.
     std::vector<int> sizes;
-    for (double f : fracs) sizes.push_back(bet_to_for_fraction(st, f));
+    if (raises_this_street < ba.max_raises[s]) {
+      const auto& fracs = raises_this_street == 0 ? ba.first_bet[s] : ba.raise[s];
+      for (double f : fracs) sizes.push_back(bet_to_for_fraction(st, f));
+    }
     sizes.push_back(la.max_to);
     std::sort(sizes.begin(), sizes.end());
     sizes.erase(std::unique(sizes.begin(), sizes.end()), sizes.end());

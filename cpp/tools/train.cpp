@@ -2,6 +2,7 @@
 //          (--iterations N | --minutes M) [--checkpoint-minutes 30] [--out DIR] [--resume]
 //          [--discount-every N] [--discount-until N]
 #include <chrono>
+#include <csignal>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -20,6 +21,9 @@ namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 
 namespace {
+volatile std::sig_atomic_t g_stop = 0;
+extern "C" void on_stop_signal(int) { g_stop = 1; }
+
 int usage() {
   std::cerr << "usage: pk_train --name NAME --abstraction DIR --betting PRESET "
                "(--iterations N | --minutes M) [--threads N] [--seed S] "
@@ -70,7 +74,6 @@ int main(int argc, char** argv) {
     const fs::path out = opt.count("out") ? fs::path(opt["out"])
                                           : fs::path(home ? home : ".") / ".cache/poker_agent/blueprints" / opt["name"];
     fs::create_directories(out);
-    const fs::path ckpt = out / "checkpoint.bin", prev = out / "checkpoint.prev.bin";
 
     const fs::path abs_dir = opt["abstraction"];
     const std::string meta = read_file(abs_dir / "meta.json");
@@ -81,8 +84,8 @@ int main(int argc, char** argv) {
     std::cout << "tree nodes " << tree.num_nodes() << ", infoset-actions " << trainer.num_infoset_actions()
               << ", memory " << trainer.memory_bytes() / 1e9 << " GB, threads " << cfg.threads << std::endl;
     if (resume) {
-      pk::load_checkpoint(ckpt, trainer, tree, meta);
-      std::cout << "resumed at iteration " << trainer.iteration() << std::endl;
+      const fs::path used = pk::load_latest(out, trainer, tree, meta);
+      std::cout << "resumed at iteration " << trainer.iteration() << " from " << used << std::endl;
     }
     {
       std::ofstream info(out / "run.txt");
@@ -97,8 +100,7 @@ int main(int argc, char** argv) {
     uint64_t chunk = 10000;
 
     auto checkpoint = [&](const char* why) {
-      if (fs::exists(ckpt)) fs::rename(ckpt, prev);
-      pk::save_checkpoint(ckpt, trainer, tree, meta);
+      pk::save_rotating(out, trainer, tree, meta);
       const double el = seconds_since(start);
       std::cout << "[" << why << "] iteration " << trainer.iteration() << ", elapsed " << el << " s, "
                 << (trainer.iteration() - start_iter) / std::max(el, 1e-9) << " it/s, nonfinite "
@@ -106,7 +108,9 @@ int main(int argc, char** argv) {
       last_ckpt = Clock::now();
     };
 
-    while (trainer.iteration() < target_iters && seconds_since(start) < target_seconds) {
+    std::signal(SIGTERM, on_stop_signal);  // spot preemption notice
+    std::signal(SIGINT, on_stop_signal);
+    while (trainer.iteration() < target_iters && seconds_since(start) < target_seconds && !g_stop) {
       const auto t0 = Clock::now();
       trainer.run(std::min(chunk, target_iters - trainer.iteration()));
       const double dt = seconds_since(t0);
@@ -114,7 +118,7 @@ int main(int argc, char** argv) {
       chunk = std::max<uint64_t>(1000, static_cast<uint64_t>(chunk * std::clamp(5.0 / std::max(dt, 1e-3), 0.5, 2.0)));
       if (seconds_since(last_ckpt) >= ckpt_minutes * 60) checkpoint("checkpoint");
     }
-    checkpoint("final");
+    checkpoint(g_stop ? "signal" : "final");
   } catch (const std::exception& e) {
     std::cerr << "error: " << e.what() << "\n";
     return 1;

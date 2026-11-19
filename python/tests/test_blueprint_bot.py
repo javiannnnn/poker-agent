@@ -44,10 +44,22 @@ def test_blueprint_bot_returns_legal_tokens(blueprint):
 
 def test_blueprint_action_probs_sum_to_one(blueprint):
     st = _pk.HandState()
-    probs = blueprint.policy.action_probs(st, HOLE, [], 1)
+    probs = blueprint.policy.action_probs(st, HOLE, [])
     assert abs(sum(probs.values()) - 1.0) < 1e-5
 
 
 def test_unknown_betting_preset_raises(blueprint):
     with pytest.raises(ValueError):
         _pk.BlueprintPolicy("x", "y", "nope")
+
+
+def test_blueprint_self_play_is_exactly_zero(blueprint):
+    from poker_agent.match import play_mirrored
+    r = play_mirrored(blueprint, blueprint, deals=200, seed=1)
+    assert r.a_chips == 0
+
+
+def test_blueprint_decisions_are_deterministic(blueprint):
+    st = _pk.parse_action_string("b300")
+    obs = Observation(seat=0, hole=HOLE, board=[], state=st)
+    assert len({blueprint.act(obs) for _ in range(20)}) == 1

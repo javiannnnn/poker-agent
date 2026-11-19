@@ -25,7 +25,7 @@ MccfrTrainer::MccfrTrainer(const BettingTree& tree, const Dealer& dealer, MccfrC
     total += static_cast<size_t>(dealer_.num_buckets(node.street)) * node.num_actions;
   }
   regrets_.assign(total, 0.0f);
-  strategy_sums_.assign(total, 0.0f);
+  strategy_sums_.assign(total, 0.0);
   std::seed_seq seq{cfg_.seed};
   std::vector<uint64_t> seeds(cfg_.threads);
   seq.generate(seeds.begin(), seeds.end());
@@ -36,23 +36,24 @@ size_t MccfrTrainer::infoset_index(uint32_t node, uint16_t bucket) const {
   return offset_[node] + static_cast<size_t>(bucket) * tree_.node(node).num_actions;
 }
 
-float MccfrTrainer::load(const std::vector<float>& v, size_t i) const {
-  if (cfg_.threads == 1) return v[i];
-  return std::atomic_ref<float>(const_cast<float&>(v[i])).load(std::memory_order_relaxed);
+float MccfrTrainer::load_regret(size_t i) const {
+  if (cfg_.threads == 1) return regrets_[i];
+  return std::atomic_ref<float>(const_cast<float&>(regrets_[i])).load(std::memory_order_relaxed);
 }
 
-void MccfrTrainer::add(std::vector<float>& v, size_t i, float delta) {
+template <typename T>
+void MccfrTrainer::add(std::vector<T>& v, size_t i, T delta) {
   if (cfg_.threads == 1) {
     v[i] += delta;
     return;
   }
-  std::atomic_ref<float>(v[i]).fetch_add(delta, std::memory_order_relaxed);
+  std::atomic_ref<T>(v[i]).fetch_add(delta, std::memory_order_relaxed);
 }
 
 void MccfrTrainer::regret_matching(size_t base, int num_actions, double* out) const {
   double sum = 0;
   for (int a = 0; a < num_actions; ++a) {
-    const float r = load(regrets_, base + a);
+    const float r = load_regret(base + a);
     out[a] = std::isfinite(r) && r > 0 ? r : 0.0;
     sum += out[a];
   }
@@ -60,6 +61,7 @@ void MccfrTrainer::regret_matching(size_t base, int num_actions, double* out) co
 }
 
 std::vector<float> MccfrTrainer::current_strategy(uint32_t node, uint16_t bucket) const {
+  if (regrets_.size() != strategy_sums_.size()) throw std::logic_error("regrets were released");
   const int na = tree_.node(node).num_actions;
   double s[kMaxActions];
   regret_matching(infoset_index(node, bucket), na, s);
@@ -71,12 +73,12 @@ std::vector<float> MccfrTrainer::average_strategy(uint32_t node, uint16_t bucket
   const size_t base = infoset_index(node, bucket);
   double sum = 0;
   for (int a = 0; a < na; ++a) {
-    const float x = strategy_sums_[base + a];
+    const double x = strategy_sums_[base + a];
     if (std::isfinite(x) && x > 0) sum += x;
   }
   std::vector<float> out(na);
   for (int a = 0; a < na; ++a) {
-    const float x = strategy_sums_[base + a];
+    const double x = strategy_sums_[base + a];
     out[a] = sum > 0 ? static_cast<float>((std::isfinite(x) && x > 0 ? x : 0) / sum) : 1.0f / na;
   }
   return out;
@@ -85,7 +87,7 @@ std::vector<float> MccfrTrainer::average_strategy(uint32_t node, uint16_t bucket
 size_t MccfrTrainer::count_nonfinite() const {
   size_t n = 0;
   for (float x : regrets_) n += !std::isfinite(x);
-  for (float x : strategy_sums_) n += !std::isfinite(x);
+  for (double x : strategy_sums_) n += !std::isfinite(x);
   return n;
 }
 
@@ -113,7 +115,7 @@ double MccfrTrainer::traverse(uint32_t n, int traverser, const Deal& deal, std::
     for (int a = 0; a < na; ++a) add(regrets_, base + a, static_cast<float>(util[a] - node_util));
     return node_util;
   }
-  for (int a = 0; a < na; ++a) add(strategy_sums_, base + a, static_cast<float>(sigma[a]));
+  for (int a = 0; a < na; ++a) add(strategy_sums_, base + a, sigma[a]);
   double r = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
   int pick = na - 1;
   for (int a = 0; a < na; ++a) {
@@ -147,11 +149,17 @@ void MccfrTrainer::run_chunk(uint64_t count) {
 void MccfrTrainer::discount() {
   const double d = static_cast<double>(discounts_ + 1) / (discounts_ + 2);
   for (float& x : regrets_) x = static_cast<float>(x * d);
-  for (float& x : strategy_sums_) x = static_cast<float>(x * d);
+  for (double& x : strategy_sums_) x *= d;
   ++discounts_;
 }
 
+void MccfrTrainer::release_regrets() {
+  regrets_.clear();
+  regrets_.shrink_to_fit();
+}
+
 void MccfrTrainer::run(uint64_t iterations) {
+  if (regrets_.size() != strategy_sums_.size()) throw std::logic_error("regrets were released");
   const uint64_t target = iteration_ + iterations;
   const uint64_t every = cfg_.discount_every;
   while (iteration_ < target) {

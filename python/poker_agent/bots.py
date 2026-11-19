@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import zlib
 from dataclasses import dataclass
 from typing import Callable, Protocol
 
@@ -91,8 +92,10 @@ class BlueprintBot:
         self._seed = seed
 
     def act(self, obs: Observation) -> str:
-        self._seed += 1
-        return self.policy.act(obs.state, obs.hole, obs.board, self._seed)
+        # Seed from the situation itself: identical situations get identical decisions,
+        # so mirrored deals cancel exactly and runs are reproducible.
+        key = f"{self._seed}|{obs.hole}|{obs.board}|{obs.state.action_string()}"
+        return self.policy.act(obs.state, obs.hole, obs.board, zlib.crc32(key.encode()))
 
 
 def blueprint_from_env() -> BlueprintBot:

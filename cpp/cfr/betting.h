@@ -14,7 +14,7 @@ namespace pk {
 struct BettingAbstraction {
   std::string name;
   std::array<std::vector<double>, 4> first_bet, raise;
-  std::array<int, 4> max_raises;  // counts every voluntary bet/raise incl. all-in
+  std::array<int, 4> max_raises;  // sized bets per street; all-in is always offered
 
   static BettingAbstraction preset(std::string_view name);
 };

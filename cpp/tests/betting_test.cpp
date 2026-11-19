@@ -71,20 +71,34 @@ TEST(Betting, NearAllInSizeBecomesAllIn) {
   EXPECT_EQ(toks, (std::vector<std::string>{"k", "b3564", "b8100", "b14600"}));
 }
 
-TEST(Betting, SmallRespectsRaiseCaps) {
+TEST(Betting, SmallRespectsRaiseCapsExceptAllIn) {
   BettingTree t = BettingTree::build(BettingAbstraction::preset("small"));
   const int cap[4] = {3, 2, 2, 2};
-  std::function<void(uint32_t, int, int)> walk = [&](uint32_t n, int street, int bets) {
+  std::function<void(uint32_t, HandState, int)> walk = [&](uint32_t n, HandState st, int bets) {
     const Node& node = t.node(n);
     if (node.player == -1) return;
-    if (node.street != street) street = node.street, bets = 0;
     for (int i = 0; i < node.num_actions; ++i) {
-      const int b = bets + (t.action(n, i).kind == Action::Bet);
-      ASSERT_LE(b, cap[street]) << t.action_string(t.child(n, i));
-      walk(t.child(n, i), street, b);
+      const Action& a = t.action(n, i);
+      const bool allin = a.kind == Action::Bet && a.to == st.legal().max_to;
+      if (a.kind == Action::Bet && !allin) {
+        ASSERT_LT(bets, cap[node.street]) << t.action_string(t.child(n, i));
+      }
+      HandState next = st;
+      next.apply(a);
+      const int b = next.street() != st.street() ? 0 : bets + (a.kind == Action::Bet);
+      walk(t.child(n, i), next, b);
     }
   };
-  walk(t.root(), 0, 0);
+  walk(t.root(), HandState{}, 0);
+}
+
+TEST(Betting, CappedStreetStillOffersAllIn) {
+  // tiny: SB opens 300, BB raises to 900 -> cap 2 reached; SB may still shove.
+  HandState st = *parse_action_string("b300b900");
+  auto acts = abstract_actions(st, BettingAbstraction::preset("tiny"), 2);
+  std::vector<std::string> toks;
+  for (auto& a : acts) toks.push_back(a.str());
+  EXPECT_EQ(toks, (std::vector<std::string>{"f", "c", "b20000"}));
 }
 
 TEST(Betting, FingerprintStableAndDistinct) {

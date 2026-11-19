@@ -48,6 +48,16 @@ double fraction_of(const HandState& st, int to) {
   return static_cast<double>(to - street_max) / (st.pot() + la.call_amount);
 }
 
+// Uniform [0, 1) value fixed by `key` (FNV-1a), so a translation is a function of history.
+double stable_uniform(const std::string& key) {
+  uint64_t h = 1469598103934665603ull;
+  for (unsigned char c : key) h = (h ^ c) * 1099511628211ull;
+  h ^= h >> 33;
+  h *= 0xff51afd7ed558ccdull;
+  h ^= h >> 33;
+  return static_cast<double>(h >> 11) * 0x1.0p-53;
+}
+
 Action passive(const HandState& st) {
   return st.legal().check ? Action{Action::Check} : Action{Action::Call};
 }
@@ -72,8 +82,7 @@ struct BlueprintPolicy::Impl {
 
   // Index of the tree child at node n (tree state ts) that real action `a` (in real
   // state rs) maps to.
-  int map_child(uint32_t n, const HandState& ts, const HandState& rs, const Action& a,
-                std::mt19937_64& rng) const {
+  int map_child(uint32_t n, const HandState& ts, const HandState& rs, const Action& a) const {
     const Node& node = tree.node(n);
     int passive_i = -1, fold_i = -1;
     std::vector<std::pair<double, int>> bets;  // (fraction in tree state, child index)
@@ -99,19 +108,19 @@ struct BlueprintPolicy::Impl {
       const auto [B, ib] = bets[k + 1];
       if (x >= A && x <= B) {
         const double p = translate_low_prob(A, B, x);
-        return std::uniform_real_distribution<double>(0, 1)(rng) < p ? ia : ib;
+        return stable_uniform(rs.action_string() + "|" + a.str()) < p ? ia : ib;
       }
     }
     return bets.back().second;
   }
 
   // Replays the real history; returns (node, tree state at node).
-  std::pair<uint32_t, HandState> locate(const HandState& real, std::mt19937_64& rng) const {
+  std::pair<uint32_t, HandState> locate(const HandState& real) const {
     uint32_t n = tree.root();
     HandState ts, rs;
     for (const Action& a : history(real)) {
       if (tree.node(n).player == -1) break;
-      const int i = map_child(n, ts, rs, a, rng);
+      const int i = map_child(n, ts, rs, a);
       ts.apply(tree.action(n, i));
       rs.apply(a);
       n = tree.child(n, i);
@@ -129,21 +138,21 @@ BlueprintPolicy BlueprintPolicy::load(const fs::path& blueprint_dir, const fs::p
   auto impl = std::make_unique<Impl>(CardAbstraction::load(abstraction_dir), betting);
   load_checkpoint(blueprint_dir / "checkpoint.bin", impl->trainer, impl->tree,
                   read_file(abstraction_dir / "meta.json"));
+  impl->trainer.release_regrets();  // playing only needs the average strategy
   return BlueprintPolicy(std::move(impl));
 }
 
-uint32_t BlueprintPolicy::locate(const HandState& real, std::mt19937_64& rng) const {
-  return impl_->locate(real, rng).first;
-}
+uint32_t BlueprintPolicy::locate(const HandState& real) const { return impl_->locate(real).first; }
+
+size_t BlueprintPolicy::strategy_bytes() const { return impl_->trainer.memory_bytes(); }
 
 const Node& BlueprintPolicy::node(uint32_t n) const { return impl_->tree.node(n); }
 
 std::vector<std::pair<Action, float>> BlueprintPolicy::action_probs(const HandState& real,
                                                                     const Card hole[2],
-                                                                    const Card* board,
-                                                                    std::mt19937_64& rng) const {
+                                                                    const Card* board) const {
   if (real.is_terminal()) throw std::invalid_argument("hand is over");
-  const auto [n, ts] = impl_->locate(real, rng);
+  const auto [n, ts] = impl_->locate(real);
   const Node& node = impl_->tree.node(n);
   const std::vector<std::pair<Action, float>> fallback = {{passive(real), 1.0f}};
   if (node.player == -1 || node.street != real.street()) return fallback;
@@ -173,7 +182,7 @@ std::vector<std::pair<Action, float>> BlueprintPolicy::action_probs(const HandSt
 
 Action BlueprintPolicy::act(const HandState& real, const Card hole[2], const Card* board,
                             std::mt19937_64& rng) const {
-  const auto probs = action_probs(real, hole, board, rng);
+  const auto probs = action_probs(real, hole, board);
   double r = std::uniform_real_distribution<double>(0, 1)(rng);
   for (const auto& [a, p] : probs)
     if ((r -= p) < 0) return a;

@@ -145,14 +145,13 @@ PYBIND11_MODULE(_pk, m) {
            py::arg("state"), py::arg("hole"), py::arg("board"), py::arg("seed"))
       .def("action_probs",
            [](const BlueprintPolicy& p, const HandState& st, const std::vector<int>& hole,
-              const std::vector<int>& board, uint64_t seed) {
+              const std::vector<int>& board) {
              auto h = to_cards(hole), b = to_cards(board);
              require_size(h, 2, "hole");
-             std::mt19937_64 rng(seed);
              py::dict d;
-             for (const auto& [a, prob] : p.action_probs(st, h.data(), b.empty() ? nullptr : b.data(), rng))
+             for (const auto& [a, prob] : p.action_probs(st, h.data(), b.empty() ? nullptr : b.data()))
                d[py::str(a.str())] = prob;
              return d;
            },
-           py::arg("state"), py::arg("hole"), py::arg("board"), py::arg("seed"));
+           py::arg("state"), py::arg("hole"), py::arg("board"));
 }

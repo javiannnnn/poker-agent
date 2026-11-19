@@ -26,11 +26,15 @@ class BlueprintPolicy {
   BlueprintPolicy(BlueprintPolicy&&) noexcept;
   ~BlueprintPolicy();
 
+  // Deterministic: off-tree translation draws are seeded by the history itself, so a
+  // hand keeps one consistent mapping across decisions.
   std::vector<std::pair<Action, float>> action_probs(const HandState& real, const Card hole[2],
-                                                     const Card* board, std::mt19937_64& rng) const;
+                                                     const Card* board) const;
+  // Samples from action_probs with `rng`.
   Action act(const HandState& real, const Card hole[2], const Card* board, std::mt19937_64& rng) const;
-  uint32_t locate(const HandState& real, std::mt19937_64& rng) const;
+  uint32_t locate(const HandState& real) const;
   const Node& node(uint32_t n) const;
+  size_t strategy_bytes() const;
 
  private:
   struct Impl;
