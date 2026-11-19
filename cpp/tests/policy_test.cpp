@@ -1,0 +1,164 @@
+#include "cfr/policy.h"
+
+#include <gtest/gtest.h>
+
+#include <fstream>
+#include <numeric>
+#include <sstream>
+
+#include "abstraction/card_abstraction.h"
+#include "cfr/checkpoint.h"
+#include "cfr/dealer.h"
+#include "fake_abstraction.h"
+
+using namespace pk;
+namespace fs = std::filesystem;
+
+namespace {
+constexpr int kBoardLen[4] = {0, 3, 4, 5};
+
+std::string read_file(const fs::path& p) {
+  std::ifstream f(p);
+  std::stringstream ss;
+  ss << f.rdbuf();
+  return ss.str();
+}
+
+// Trains a tiny blueprint once per process on a fake 2-bucket abstraction.
+struct Fixture {
+  fs::path abs_dir, bp_dir;
+  Fixture() {
+    abs_dir = test_support::fake_abstraction("pk_fake_abs_2222", {169, 2, 2, 2});
+    bp_dir = fs::temp_directory_path() / "pk_policy_blueprint";
+    fs::create_directories(bp_dir);
+    CardAbstraction ca = CardAbstraction::load(abs_dir);
+    HunlDealer dealer = HunlDealer::from_abstraction(ca);
+    BettingTree tree = BettingTree::build(BettingAbstraction::preset("tiny"));
+    MccfrConfig cfg;
+    cfg.discount_every = 1000;
+    cfg.discount_until = 5000;
+    MccfrTrainer tr(tree, dealer, cfg);
+    tr.run(5000);
+    save_checkpoint(bp_dir / "checkpoint.bin", tr, tree, read_file(abs_dir / "meta.json"));
+  }
+};
+const Fixture& fixture() {
+  static const Fixture f;
+  return f;
+}
+const BlueprintPolicy& policy() {
+  static const BlueprintPolicy p =
+      BlueprintPolicy::load(fixture().bp_dir, fixture().abs_dir, BettingAbstraction::preset("tiny"));
+  return p;
+}
+
+Action random_real_action(const HandState& st, std::mt19937_64& rng) {
+  const LegalActions la = st.legal();
+  std::vector<Action> opts;
+  if (la.fold) opts.push_back({Action::Fold});
+  if (la.check) opts.push_back({Action::Check});
+  if (la.call) opts.push_back({Action::Call});
+  if (la.bet) {
+    opts.push_back({Action::Bet, std::uniform_int_distribution<int>(la.min_to, la.max_to)(rng)});
+    opts.push_back({Action::Bet, la.max_to});
+  }
+  return opts[std::uniform_int_distribution<size_t>(0, opts.size() - 1)(rng)];
+}
+}  // namespace
+
+TEST(Policy, PseudoHarmonicTranslation) {
+  EXPECT_DOUBLE_EQ(translate_low_prob(0.33, 0.75, 0.33), 1.0);
+  EXPECT_DOUBLE_EQ(translate_low_prob(0.33, 0.75, 0.75), 0.0);
+  const double A = 0.33, B = 0.75, x = 0.5;
+  EXPECT_DOUBLE_EQ(translate_low_prob(A, B, x), ((B - x) * (1 + A)) / ((B - A) * (1 + x)));
+  double prev = 1.1;
+  for (double xx = 0.33; xx <= 0.75; xx += 0.01) {
+    const double p = translate_low_prob(A, B, xx);
+    EXPECT_LT(p, prev);
+    prev = p;
+  }
+}
+
+TEST(Policy, OnTreeHistoriesLocateExactly) {
+  BettingTree tree = BettingTree::build(BettingAbstraction::preset("tiny"));
+  std::mt19937_64 rng(4);
+  for (int t = 0; t < 2000; ++t) {
+    uint32_t n = tree.root();
+    HandState real;
+    while (tree.node(n).player != -1 && std::uniform_int_distribution<int>(0, 5)(rng) > 0) {
+      const int i = std::uniform_int_distribution<int>(0, tree.node(n).num_actions - 1)(rng);
+      ASSERT_TRUE(real.apply(tree.action(n, i)));
+      n = tree.child(n, i);
+    }
+    ASSERT_EQ(policy().locate(real), n) << real.action_string();
+  }
+}
+
+TEST(Policy, ActIsAlwaysLegalForArbitraryHistories) {
+  std::mt19937_64 rng(5);
+  int checked = 0, fallbacks = 0;
+  for (int t = 0; t < 2000; ++t) {
+    Card c[9];
+    HunlDealer::deal_cards(rng, c);
+    HandState real;
+    while (!real.is_terminal()) {
+      const int seat = static_cast<int>(real.to_act());
+      const Card* hole = c + 2 * seat;
+      const Card* board = kBoardLen[real.street()] ? c + 4 : nullptr;
+      auto probs = policy().action_probs(real, hole, board);
+      double sum = 0;
+      for (auto& [a, p] : probs) {
+        HandState copy = real;
+        ASSERT_TRUE(copy.apply(a)) << real.action_string() << " + " << a.str();
+        sum += p;
+      }
+      ASSERT_NEAR(sum, 1.0, 1e-5);
+      if (policy().node(policy().locate(real)).player == -1) ++fallbacks;
+      const Action mine = policy().act(real, hole, board, rng);
+      ASSERT_TRUE(HandState(real).apply(mine)) << real.action_string() << " + " << mine.str();
+      ++checked;
+      real.apply(std::uniform_int_distribution<int>(0, 1)(rng) ? mine : random_real_action(real, rng));
+    }
+  }
+  std::cout << "policy decisions checked " << checked << ", terminal-node fallbacks " << fallbacks << "\n";
+  EXPECT_GT(checked, 2000);
+}
+
+TEST(Policy, TranslationIsStableWithinAHand) {
+  std::mt19937_64 rng(11);
+  for (int t = 0; t < 1000; ++t) {
+    HandState real;
+    uint32_t prev = policy().locate(real);
+    while (!real.is_terminal()) {
+      real.apply(random_real_action(real, rng));
+      const uint32_t n = policy().locate(real);
+      ASSERT_EQ(policy().locate(real), n);  // same history, same node
+      const Node& p = policy().node(prev);
+      if (p.player != -1) {
+        ASSERT_GE(n, p.first_child) << real.action_string();
+        ASSERT_LT(n, p.first_child + p.num_actions) << real.action_string();
+      }
+      prev = n;
+    }
+  }
+}
+
+TEST(Policy, OverCapRaiseMapsToAllInNotCall) {
+  // tiny cap is 2: after b300b900 the SB re-raise to 3000 is over the cap.
+  HandState real = *parse_action_string("b300b900b3000");
+  const Node& n = policy().node(policy().locate(real));
+  ASSERT_EQ(n.player, 0);
+  EXPECT_EQ(n.street, 0);
+  bool has_fold = false;
+  for (const auto& [a, p] : policy().action_probs(real, parse_cards("7c2d").data(), nullptr))
+    has_fold |= a.kind == Action::Fold;
+  EXPECT_TRUE(has_fold);
+}
+
+TEST(Policy, ReleasesRegretsAfterLoading) {
+  CardAbstraction ca = CardAbstraction::load(fixture().abs_dir);
+  HunlDealer dealer = HunlDealer::from_abstraction(ca);
+  BettingTree tree = BettingTree::build(BettingAbstraction::preset("tiny"));
+  MccfrTrainer full(tree, dealer, MccfrConfig{});
+  EXPECT_EQ(policy().strategy_bytes(), full.memory_bytes() - full.num_infoset_actions() * sizeof(float));
+}

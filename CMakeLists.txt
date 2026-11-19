@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(poker_agent LANGUAGES CXX)
+project(poker_agent LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -10,7 +10,8 @@ endif()
 # Keep assertions on in every build type.
 string(REPLACE "-DNDEBUG" "" CMAKE_CXX_FLAGS_RELWITHDEBINFO "${CMAKE_CXX_FLAGS_RELWITHDEBINFO}")
 string(REPLACE "-DNDEBUG" "" CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE}")
-add_compile_options(-Wall -Wextra)
+add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Wall> $<$<COMPILE_LANGUAGE:CXX>:-Wextra>)
+find_package(OpenMP REQUIRED)
 
 include(FetchContent)
 FetchContent_Declare(googletest
@@ -25,14 +26,29 @@ file(GLOB PK_ENGINE_SOURCES CONFIGURE_DEPENDS cpp/engine/*.cpp)
 add_library(pk_engine STATIC ${PK_ENGINE_SOURCES})
 target_include_directories(pk_engine PUBLIC cpp)
 
+include(cmake/hand_isomorphism.cmake)
+file(GLOB PK_ABSTRACTION_SOURCES CONFIGURE_DEPENDS cpp/abstraction/*.cpp)
+add_library(pk_abstraction STATIC ${PK_ABSTRACTION_SOURCES})
+target_link_libraries(pk_abstraction PUBLIC pk_engine OpenMP::OpenMP_CXX PRIVATE hand_isomorphism)
+
+add_executable(pk_build_abstraction cpp/tools/build_abstraction.cpp)
+target_link_libraries(pk_build_abstraction PRIVATE pk_abstraction)
+
+file(GLOB PK_CFR_SOURCES CONFIGURE_DEPENDS cpp/cfr/*.cpp)
+add_library(pk_cfr STATIC ${PK_CFR_SOURCES})
+target_link_libraries(pk_cfr PUBLIC pk_abstraction)
+
 enable_testing()
 file(GLOB PK_TEST_SOURCES CONFIGURE_DEPENDS cpp/tests/*_test.cpp)
 add_executable(pk_tests ${PK_TEST_SOURCES})
-target_link_libraries(pk_tests PRIVATE pk_engine GTest::gtest_main)
+target_link_libraries(pk_tests PRIVATE pk_cfr GTest::gtest_main)
 include(GoogleTest)
 gtest_discover_tests(pk_tests DISCOVERY_TIMEOUT 60)
 
 pybind11_add_module(_pk cpp/bindings/pk_module.cpp)
-target_link_libraries(_pk PRIVATE pk_engine)
+target_link_libraries(_pk PRIVATE pk_cfr)
 set_target_properties(_pk PROPERTIES
   LIBRARY_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/python/poker_agent)
+
+add_executable(pk_train cpp/tools/train.cpp)
+target_link_libraries(pk_train PRIVATE pk_cfr)

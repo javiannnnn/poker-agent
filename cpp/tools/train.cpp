@@ -1,0 +1,127 @@
+// pk_train --name NAME --abstraction DIR --betting PRESET [--threads N] [--seed S]
+//          (--iterations N | --minutes M) [--checkpoint-minutes 30] [--out DIR] [--resume]
+//          [--discount-every N] [--discount-until N]
+#include <chrono>
+#include <csignal>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <sstream>
+#include <thread>
+
+#include "abstraction/card_abstraction.h"
+#include "cfr/betting.h"
+#include "cfr/checkpoint.h"
+#include "cfr/dealer.h"
+#include "cfr/mccfr.h"
+
+namespace fs = std::filesystem;
+using Clock = std::chrono::steady_clock;
+
+namespace {
+volatile std::sig_atomic_t g_stop = 0;
+extern "C" void on_stop_signal(int) { g_stop = 1; }
+
+int usage() {
+  std::cerr << "usage: pk_train --name NAME --abstraction DIR --betting PRESET "
+               "(--iterations N | --minutes M) [--threads N] [--seed S] "
+               "[--checkpoint-minutes M] [--out DIR] [--resume] "
+               "[--discount-every N] [--discount-until N]\n";
+  return 2;
+}
+
+std::string read_file(const fs::path& p) {
+  std::ifstream f(p);
+  if (!f) throw std::runtime_error("cannot read " + p.string());
+  std::stringstream ss;
+  ss << f.rdbuf();
+  return ss.str();
+}
+
+double seconds_since(Clock::time_point t) {
+  return std::chrono::duration<double>(Clock::now() - t).count();
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+  std::map<std::string, std::string> opt;
+  bool resume = false;
+  for (int i = 1; i < argc; ++i) {
+    const std::string a = argv[i];
+    if (a == "--resume") {
+      resume = true;
+    } else if (a.rfind("--", 0) == 0 && i + 1 < argc) {
+      opt[a.substr(2)] = argv[++i];
+    } else {
+      return usage();
+    }
+  }
+  if (!opt.count("name") || !opt.count("abstraction") || !opt.count("betting") ||
+      (opt.count("iterations") == opt.count("minutes")))
+    return usage();
+
+  try {
+    pk::MccfrConfig cfg;
+    cfg.threads = opt.count("threads") ? std::stoi(opt["threads"])
+                                       : static_cast<int>(std::thread::hardware_concurrency());
+    if (opt.count("seed")) cfg.seed = std::stoull(opt["seed"]);
+    if (opt.count("discount-every")) cfg.discount_every = std::stoull(opt["discount-every"]);
+    if (opt.count("discount-until")) cfg.discount_until = std::stoull(opt["discount-until"]);
+    const double ckpt_minutes = opt.count("checkpoint-minutes") ? std::stod(opt["checkpoint-minutes"]) : 30;
+    const char* home = std::getenv("HOME");
+    const fs::path out = opt.count("out") ? fs::path(opt["out"])
+                                          : fs::path(home ? home : ".") / ".cache/poker_agent/blueprints" / opt["name"];
+    fs::create_directories(out);
+
+    const fs::path abs_dir = opt["abstraction"];
+    const std::string meta = read_file(abs_dir / "meta.json");
+    const pk::CardAbstraction ca = pk::CardAbstraction::load(abs_dir);
+    const pk::HunlDealer dealer = pk::HunlDealer::from_abstraction(ca);
+    const pk::BettingTree tree = pk::BettingTree::build(pk::BettingAbstraction::preset(opt["betting"]));
+    pk::MccfrTrainer trainer(tree, dealer, cfg);
+    std::cout << "tree nodes " << tree.num_nodes() << ", infoset-actions " << trainer.num_infoset_actions()
+              << ", memory " << trainer.memory_bytes() / 1e9 << " GB, threads " << cfg.threads << std::endl;
+    if (resume) {
+      const fs::path used = pk::load_latest(out, trainer, tree, meta);
+      std::cout << "resumed at iteration " << trainer.iteration() << " from " << used << std::endl;
+    }
+    {
+      std::ofstream info(out / "run.txt");
+      info << "betting " << opt["betting"] << "\nabstraction " << fs::absolute(abs_dir).string() << "\n";
+    }
+
+    const auto start = Clock::now();
+    auto last_ckpt = start;
+    const uint64_t start_iter = trainer.iteration();
+    const uint64_t target_iters = opt.count("iterations") ? start_iter + std::stoull(opt["iterations"]) : UINT64_MAX;
+    const double target_seconds = opt.count("minutes") ? std::stod(opt["minutes"]) * 60 : 1e300;
+    uint64_t chunk = 10000;
+
+    auto checkpoint = [&](const char* why) {
+      pk::save_rotating(out, trainer, tree, meta);
+      const double el = seconds_since(start);
+      std::cout << "[" << why << "] iteration " << trainer.iteration() << ", elapsed " << el << " s, "
+                << (trainer.iteration() - start_iter) / std::max(el, 1e-9) << " it/s, nonfinite "
+                << trainer.count_nonfinite() << std::endl;
+      last_ckpt = Clock::now();
+    };
+
+    std::signal(SIGTERM, on_stop_signal);  // spot preemption notice
+    std::signal(SIGINT, on_stop_signal);
+    while (trainer.iteration() < target_iters && seconds_since(start) < target_seconds && !g_stop) {
+      const auto t0 = Clock::now();
+      trainer.run(std::min(chunk, target_iters - trainer.iteration()));
+      const double dt = seconds_since(t0);
+      // Aim for ~5 s chunks so time limits and checkpoints stay responsive.
+      chunk = std::max<uint64_t>(1000, static_cast<uint64_t>(chunk * std::clamp(5.0 / std::max(dt, 1e-3), 0.5, 2.0)));
+      if (seconds_since(last_ckpt) >= ckpt_minutes * 60) checkpoint("checkpoint");
+    }
+    checkpoint(g_stop ? "signal" : "final");
+  } catch (const std::exception& e) {
+    std::cerr << "error: " << e.what() << "\n";
+    return 1;
+  }
+  return 0;
+}
