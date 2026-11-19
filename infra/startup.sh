@@ -34,7 +34,7 @@ if [ ! -f "$OUT/ledger.json" ]; then  # fresh disk: recover the run from GCS if 
   done
 fi
 cat > /etc/pk/run.env <<EOV
-TRAIN_CMD="$SRC/build/pk_train --name $RUN --abstraction $ABSD --betting $BETTING --threads $THREADS --checkpoint-minutes 30 --out $OUT $TRAIN_FLAGS"
+TRAIN_CMD="$SRC/build/pk_train --name $RUN --abstraction $ABSD --betting $BETTING --threads $THREADS --checkpoint-minutes 15 --out $OUT $TRAIN_FLAGS"
 OUT_DIR=$OUT
 GCS_PREFIX=gs://$BUCKET/runs/$RUN
 MAX_HOURS=$MAX_HOURS
