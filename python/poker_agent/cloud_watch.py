@@ -1,0 +1,120 @@
+"""Local watcher: restarts the spot VM after preemption; never creates or deletes anything.
+
+The VM enforces the hour budget itself (cloud_run). This watcher only restarts a stopped VM,
+stops one that has run past the cap (a backstop), and exits once the run is DONE or ERROR.
+
+Usage: python -m poker_agent.cloud_watch --config infra/config.env [--every 120]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import time
+from dataclasses import dataclass
+
+from poker_agent.cloud_run import read_env
+
+CAP_SLACK_HOURS = 0.25
+
+
+class CapacityError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class WatchConfig:
+    project: str
+    zone: str
+    instance: str
+    bucket: str
+    run: str
+    max_hours: float
+    price: float
+
+    @property
+    def prefix(self) -> str:
+        return f"gs://{self.bucket}/runs/{self.run}"
+
+
+def load_config(path) -> WatchConfig:
+    e = read_env(path)
+    return WatchConfig(project=e["PROJECT"], zone=e["ZONE"], instance=e["INSTANCE"], bucket=e["BUCKET"],
+                       run=e["RUN"], max_hours=float(e["MAX_HOURS"]), price=float(e["PRICE"]))
+
+
+def used_hours(gc, cfg: WatchConfig) -> float:
+    raw = gc.cat(f"{cfg.prefix}/ledger.json")
+    return json.loads(raw)["used_seconds"] / 3600 if raw else 0.0
+
+
+def poll_once(gc, cfg: WatchConfig) -> str:
+    """One of: done, error, started, capacity-retry, stopped-at-cap, running, waiting."""
+    if gc.cat(f"{cfg.prefix}/DONE") is not None:
+        return "done"
+    if gc.cat(f"{cfg.prefix}/ERROR") is not None:
+        return "error"
+    status = gc.status(cfg.instance, cfg.zone)
+    if status in ("TERMINATED", "STOPPED"):
+        try:
+            gc.start(cfg.instance, cfg.zone)
+        except CapacityError:
+            return "capacity-retry"
+        return "started"
+    if status == "RUNNING":
+        if used_hours(gc, cfg) > cfg.max_hours + CAP_SLACK_HOURS:
+            gc.stop(cfg.instance, cfg.zone)
+            return "stopped-at-cap"
+        return "running"
+    return "waiting"  # PROVISIONING, STAGING, STOPPING, SUSPENDING, ...
+
+
+class Gcloud:
+    def __init__(self, project: str):
+        self.project = project
+
+    def _run(self, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+        return subprocess.run(["gcloud", *args, f"--project={self.project}"], capture_output=True,
+                              text=True, check=check)
+
+    def status(self, instance: str, zone: str) -> str:
+        return self._run("compute", "instances", "describe", instance, f"--zone={zone}",
+                         "--format=value(status)").stdout.strip()
+
+    def start(self, instance: str, zone: str) -> None:
+        r = self._run("compute", "instances", "start", instance, f"--zone={zone}", "--async", check=False)
+        if r.returncode != 0:
+            if "ZONE_RESOURCE_POOL_EXHAUSTED" in r.stderr or "does not have enough resources" in r.stderr:
+                raise CapacityError(r.stderr.strip())
+            raise RuntimeError(r.stderr.strip())
+
+    def stop(self, instance: str, zone: str) -> None:
+        self._run("compute", "instances", "stop", instance, f"--zone={zone}", "--async")
+
+    def cat(self, path: str) -> str | None:
+        r = self._run("storage", "cat", path, check=False)
+        return r.stdout if r.returncode == 0 else None
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--config", required=True)
+    p.add_argument("--every", type=float, default=120)
+    args = p.parse_args()
+    cfg = load_config(args.config)
+    gc = Gcloud(cfg.project)
+    while True:
+        try:
+            result = poll_once(gc, cfg)
+        except (RuntimeError, subprocess.CalledProcessError) as e:
+            result = f"gcloud-error: {e}"
+        h = used_hours(gc, cfg)
+        print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {result:15} {h:7.2f}/{cfg.max_hours:g} h  "
+              f"~{h * cfg.price:6.2f} spent", flush=True)
+        if result in ("done", "error"):
+            return
+        time.sleep(args.every)
+
+
+if __name__ == "__main__":
+    main()

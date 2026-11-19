@@ -31,7 +31,8 @@ class RunConfig:
     poll: float = 30
 
 
-def load_config(path: str | os.PathLike) -> RunConfig:
+def read_env(path: str | os.PathLike) -> dict[str, str]:
+    """KEY=VALUE lines (shell-style quotes, # comments)."""
     env = {}
     for line in Path(path).read_text().splitlines():
         line = line.strip()
@@ -39,6 +40,11 @@ def load_config(path: str | os.PathLike) -> RunConfig:
             continue
         k, v = line.split("=", 1)
         env[k.strip()] = " ".join(shlex.split(v))  # strips quotes
+    return env
+
+
+def load_config(path: str | os.PathLike) -> RunConfig:
+    env = read_env(path)
     return RunConfig(train_cmd=shlex.split(env["TRAIN_CMD"]), out_dir=Path(env["OUT_DIR"]),
                      gcs_prefix=env["GCS_PREFIX"], max_hours=float(env["MAX_HOURS"]))
 
