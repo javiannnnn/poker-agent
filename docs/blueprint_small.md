@@ -76,48 +76,24 @@ Caveats:
 - This estimate assumes the medium tree is **3× slower per iteration**. The Phase 3 calibration
   run measures the real figure.
 
-### Price (console figure, 2026-11-19)
+### Price (confirmed in console, 2026-11-19)
 
-The user read about **2.10/hr for C2D in the console**. That is more than twice the third-party
-snapshot below. Two things to confirm:
-- whether 2.10 is SGD or USD;
-- whether it is the Spot provisioning price, since spot is usually 60–90% below on-demand.
+The user confirmed **c2d spot at 0.91/hr** in the console, which matches the snapshot below.
+An earlier 2.10/hr figure was the non-spot price. The 56-vCPU high-CPU or standard C2D
+shapes, and `t2d-standard-60`, are still worth comparing per vCPU-hour, since the
+strategy needs under 4 GB.
 
-Budget for the main run: about 130 SGD (≈ 100 USD).
-
-| Assumption | Hours | Iterations (medium tree, ×3 cost, 56 vCPU) |
-|---|---|---|
-| 2.10 SGD/hr | ~62 h | ~9.9e10 |
-| 2.10 USD/hr | ~48 h | ~7.7e10 |
-
-Iterations per infoset-action on the medium tree:
-
-| Assumption | B = 200 (93M IA) | B = 300 (140M IA) | B = 500 (233M IA) |
-|---|---|---|---|
-| 2.10 SGD/hr | ~1,060 | ~710 | ~425 |
-| 2.10 USD/hr | ~825 | ~550 | ~330 |
-
-**Revised recommendation at this price:** the medium tree with **B = 300** postflop buckets
-(140M infoset-actions, 1.7 GB). That stays near the ~640 iterations per infoset-action that
-worked locally. Drop to B = 200 if the price turns out to be USD.
-
-The strategy needs under 2 GB, so the cheapest shape that works is fine. Compare cost per
-vCPU-hour in the console across:
-- `c2d-highcpu-56`;
-- `t2d-standard-60` (one physical core per vCPU, which suits CPU-bound MCCFR);
-- `n2d-highcpu-96`.
-
-### Earlier third-party price (superseded)
+### Third-party snapshot
 
 A Holori snapshot gives **c2d-highmem-56 spot in us-central1 at $0.9073/hr** (on-demand $3.4292/hr).
 No spot price was found for N2D-96.
 
 These are third-party figures. Read the real price from the GCP console or Cloud Billing price
-list before any spend, per the project rule. The table below is planning-grade only.
+list before any spend, per the project rule. The console has since confirmed about 0.91/hr.
 
 | Machine | Spot $/hr | Hours for 100 USD | Iterations (small tree) | Iterations (medium tree, ×3 cost) |
 |---|---|---|---|---|
-| c2d-highmem-56 | 0.9073 (unverified) | 110 h (4.6 days) | 5.3e11 | 1.8e11 |
+| c2d-highmem-56 | 0.91 (console-confirmed) | 110 h (4.6 days) | 5.3e11 | 1.8e11 |
 
 ### Convergence budget
 
@@ -132,8 +108,6 @@ Iterations per infoset-action is a convergence measure. The 2-hour small run rea
 
 ## Recommendation (input to the GCP plan)
 
-- **Superseded by the console price above:** use B = 300 (or B = 200 if the price is in USD).
-  The 500-bucket reasoning below assumed $0.91/hr.
 - **Configuration:** the medium betting tree with **500 postflop buckets per street**.
   - That gives 233M infoset-actions (2.8 GB) and about 770 iterations per infoset-action for
     about 100 USD, a bit more than the small run that converged usefully.
