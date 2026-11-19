@@ -7,9 +7,29 @@
 #include <string>
 #include <vector>
 
+#include <functional>
+#include <random>
+
 #include "abstraction/indexer.h"
+#include "abstraction/kmeans.h"
 
 namespace pk {
+
+// Feature vector for one index of a street, written to out[0..dim).
+using FeatureFn = std::function<void(uint64_t index, float* out)>;
+constexpr uint64_t kMaxKMeansSample = 2'000'000;
+
+// Fits k-means on up to max_sample indices of [0, n) and assigns every index.
+// Throws std::runtime_error on non-finite features or if any bucket ends up empty.
+std::vector<uint16_t> cluster_street(uint64_t n, int dim, int k, Distance d, const FeatureFn& feat,
+                                     std::mt19937_64& rng, uint64_t seed,
+                                     uint64_t max_sample = kMaxKMeansSample);
+
+// Writes to path + ".tmp" then renames, so a crash never leaves a partial file.
+void write_u16_atomic(const std::filesystem::path& path, const std::vector<uint16_t>& v);
+
+// Invalidates a previous build in `dir` (removes meta.json) before files are rewritten.
+void begin_build(const std::filesystem::path& dir);
 
 struct AbstractionConfig {
   std::string name;

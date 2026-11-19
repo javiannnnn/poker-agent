@@ -6,6 +6,10 @@
 #include <fstream>
 
 #include "abstraction/indexer.h"
+#include "abstraction/kmeans.h"
+
+#include <limits>
+#include <random>
 
 using namespace pk;
 namespace fs = std::filesystem;
@@ -86,4 +90,53 @@ TEST(CardAbstraction, MetaKSmallerThanBucketIdsThrows) {
 
 TEST(CardAbstraction, MissingDirectoryThrows) {
   EXPECT_THROW(CardAbstraction::load("/nonexistent/pk"), std::runtime_error);
+}
+
+TEST(CardAbstraction, MetaKLargerThanBucketIdsThrows) {
+  fs::path d = broken_copy("pk_ca_bigmeta");
+  fs::remove(d / "meta.json");
+  write_meta(d, kK[2] + 1);
+  EXPECT_THROW(CardAbstraction::load(d), std::runtime_error);
+  fs::remove_all(d);
+}
+
+TEST(ClusterStreet, StreamingPathAssignsEveryPoint) {
+  std::mt19937_64 rng(1);
+  auto feat = [](uint64_t i, float* out) { out[0] = static_cast<float>((i % 3) * 10) + (i % 7) * 0.01f; };
+  auto b = cluster_street(5000, 1, 3, Distance::L2, feat, rng, 1, /*max_sample=*/500);
+  ASSERT_EQ(b.size(), 5000u);
+  for (uint64_t i = 3; i < 5000; ++i) ASSERT_EQ(b[i], b[i % 3]) << i;
+  EXPECT_NE(b[0], b[1]);
+  EXPECT_NE(b[1], b[2]);
+  EXPECT_NE(b[0], b[2]);
+}
+
+TEST(ClusterStreet, NonFiniteFeatureThrows) {
+  std::mt19937_64 rng(1);
+  auto feat = [](uint64_t i, float* out) {
+    out[0] = i == 4321 ? std::numeric_limits<float>::quiet_NaN() : static_cast<float>(i % 3);
+  };
+  EXPECT_THROW(cluster_street(5000, 1, 3, Distance::L2, feat, rng, 1, 500), std::runtime_error);
+}
+
+TEST(AtomicWrite, ReplacesFileOnlyOnSuccess) {
+  fs::path d = fs::temp_directory_path() / "pk_atomic_write";
+  fs::remove_all(d);
+  fs::create_directories(d);
+  write_u16_atomic(d / "x.u16", {1, 2, 3});
+  EXPECT_EQ(fs::file_size(d / "x.u16"), 6u);
+  EXPECT_FALSE(fs::exists(d / "x.u16.tmp"));
+  EXPECT_THROW(write_u16_atomic(d / "missing_dir" / "y.u16", {1}), std::runtime_error);
+  fs::remove_all(d);
+}
+
+TEST(BeginBuild, RemovesStaleMeta) {
+  fs::path d = fs::temp_directory_path() / "pk_begin_build";
+  fs::remove_all(d);
+  fs::create_directories(d);
+  write_meta(d, 9);
+  begin_build(d);
+  EXPECT_FALSE(fs::exists(d / "meta.json"));
+  EXPECT_THROW(CardAbstraction::load(d), std::runtime_error);
+  fs::remove_all(d);
 }

@@ -89,3 +89,13 @@ TEST(Indexer, BoardOrderDoesNotMatterButHoleBoardSplitDoes) {
   auto swapped_hole = parse_cards("As2c"), swapped_board = parse_cards("Kd7h9dJsQh");
   EXPECT_NE(ix.index(3, hole.data(), b1.data()), ix.index(3, swapped_hole.data(), swapped_board.data()));
 }
+
+TEST(Indexer, RejectsDuplicateOrInvalidCards) {
+  HandIndexer ix;
+  auto hole = parse_cards("AsAs"), board = parse_cards("2c7h9dJsQh");
+  EXPECT_THROW(ix.index(3, hole.data(), board.data()), std::invalid_argument);
+  auto hole2 = parse_cards("AsKd"), board2 = parse_cards("Kd7h9dJsQh");
+  EXPECT_THROW(ix.index(3, hole2.data(), board2.data()), std::invalid_argument);
+  const Card bad[2] = {52, 0};
+  EXPECT_THROW(ix.index(0, bad, nullptr), std::invalid_argument);
+}

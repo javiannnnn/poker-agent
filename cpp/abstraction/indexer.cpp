@@ -52,6 +52,12 @@ uint64_t HandIndexer::index(int street, const Card hole[2], const Card* board) c
   check_street(street);
   uint8_t cards[7] = {hole[0], hole[1]};
   for (int i = 0; i < kBoardLen[street]; ++i) cards[2 + i] = board[i];
+  CardMask seen = 0;
+  for (int i = 0; i < 2 + kBoardLen[street]; ++i) {
+    if (cards[i] >= kNumCards || (seen & card_bit(cards[i])))
+      throw std::invalid_argument("invalid or duplicate card");
+    seen |= card_bit(cards[i]);
+  }
   return hand_index_last(&impl_->indexers[street], cards);
 }
 

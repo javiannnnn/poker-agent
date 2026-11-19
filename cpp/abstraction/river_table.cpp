@@ -22,10 +22,14 @@ RiverEhsTable RiverEhsTable::build(const HandIndexer& ix, int threads, uint64_t 
 }
 
 void RiverEhsTable::save(const std::filesystem::path& path) const {
-  std::ofstream f(path, std::ios::binary);
-  f.write(reinterpret_cast<const char*>(values_.data()),
-          static_cast<std::streamsize>(values_.size() * sizeof(uint16_t)));
-  if (!f) throw std::runtime_error("failed to write " + path.string());
+  const std::filesystem::path tmp = path.string() + ".tmp";  // atomic: never a partial table
+  {
+    std::ofstream f(tmp, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(values_.data()),
+            static_cast<std::streamsize>(values_.size() * sizeof(uint16_t)));
+    if (!f) throw std::runtime_error("failed to write " + tmp.string());
+  }
+  std::filesystem::rename(tmp, path);
 }
 
 RiverEhsTable RiverEhsTable::load(const std::filesystem::path& path, const HandIndexer& ix) {
