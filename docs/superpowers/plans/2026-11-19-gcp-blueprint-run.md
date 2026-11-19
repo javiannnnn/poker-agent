@@ -200,6 +200,34 @@
 - [ ] **Step 4: Run them:** `pytest -q`. Expected: all pass.
 - [ ] **Step 5: Commit:** `feat(infra): GCP spot VM scripts`.
 
+### Task 5b: Training speedups (added 2026-11-19 at the user's request)
+
+**Files:**
+- Modify: `cpp/cfr/mccfr.{h,cpp}`, `cpp/tools/train.cpp`, `CMakeLists.txt`, `infra/startup.sh`, `infra/create_vm.sh`
+- Test: `cpp/tests/mccfr_kuhn_test.cpp`, `python/tests/test_infra_scripts.py`
+
+**What it adds:**
+- **`PK_NATIVE` CMake option** (`-O3 -march=native`). Only the VM build turns it on.
+- **Regret-based pruning:**
+  - `MccfrConfig::{prune_after, prune_threshold, prune_prob}`.
+  - It only skips non-terminal actions that regret matching plays with probability 0, so the node value stays exact.
+- **Sampled average-strategy updates:**
+  - `MccfrConfig::strategy_every`: updates on a random 1/k of iterations, weighted by k.
+  - The choice is random, not by iteration number, which alternates players.
+- **Defaults:** all off, and they draw no extra random numbers, so existing results stay bit-identical.
+- **`pk_train` flags:** `--prune-after`, `--prune-threshold`, `--prune-prob`, `--strategy-every`. The VM gets them from `TRAIN_FLAGS` (metadata `pk-train-flags`).
+
+**Tests:**
+- Kuhn: a pruned action is not updated; nothing is pruned at probability 0; an action played with positive probability is never pruned; training still converges with pruning on.
+- Sampled updates: they converge for both players at k = 2 and 10, and the total strategy mass stays within 3% (unbiased).
+- Defaults unchanged.
+
+**Acceptance (local A/B on the small tree, 14 threads, after the abstraction build finishes):**
+- Two 30-minute runs from scratch: baseline vs. native build + chosen `TRAIN_FLAGS`.
+- Record it/s for each.
+- The tuned run must not lose to the baseline head-to-head: 200,000 hands, bb/100 ≥ 0 or a CI that includes 0.
+- Pick `prune_after` and `prune_threshold` from that run.
+
 ### Task 6: Calibration run (≤ 5 USD, needs the user)
 
 **Files:** Create `docs/gcp_run.md` (calibration section).

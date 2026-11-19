@@ -91,7 +91,8 @@ size_t MccfrTrainer::count_nonfinite() const {
   return n;
 }
 
-double MccfrTrainer::traverse(uint32_t n, int traverser, const Deal& deal, std::mt19937_64& rng) {
+double MccfrTrainer::traverse(uint32_t n, const Pass& pass, const Deal& deal, std::mt19937_64& rng) {
+  const int traverser = pass.traverser;
   const Node& node = tree_.node(n);
   if (node.player == -1) {
     const int opp = 1 - traverser;
@@ -108,14 +109,22 @@ double MccfrTrainer::traverse(uint32_t n, int traverser, const Deal& deal, std::
 
   if (node.player == traverser) {
     double util[kMaxActions], node_util = 0;
+    bool explored[kMaxActions];
     for (int a = 0; a < na; ++a) {
-      util[a] = traverse(tree_.child(n, a), traverser, deal, rng);
+      const uint32_t child = tree_.child(n, a);
+      // Only actions played with probability 0 are skipped, so node_util is exact.
+      explored[a] = !(pass.prune && sigma[a] == 0.0 && tree_.node(child).player != -1 &&
+                      load_regret(base + a) < cfg_.prune_threshold);
+      if (!explored[a]) continue;
+      util[a] = traverse(child, pass, deal, rng);
       node_util += sigma[a] * util[a];
     }
-    for (int a = 0; a < na; ++a) add(regrets_, base + a, static_cast<float>(util[a] - node_util));
+    for (int a = 0; a < na; ++a)
+      if (explored[a]) add(regrets_, base + a, static_cast<float>(util[a] - node_util));
     return node_util;
   }
-  for (int a = 0; a < na; ++a) add(strategy_sums_, base + a, sigma[a]);
+  if (pass.strategy_weight > 0)
+    for (int a = 0; a < na; ++a) add(strategy_sums_, base + a, sigma[a] * pass.strategy_weight);
   double r = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
   int pick = na - 1;
   for (int a = 0; a < na; ++a) {
@@ -124,7 +133,7 @@ double MccfrTrainer::traverse(uint32_t n, int traverser, const Deal& deal, std::
       break;
     }
   }
-  return traverse(tree_.child(n, pick), traverser, deal, rng);
+  return traverse(tree_.child(n, pick), pass, deal, rng);
 }
 
 void MccfrTrainer::run_chunk(uint64_t count) {
@@ -132,9 +141,15 @@ void MccfrTrainer::run_chunk(uint64_t count) {
   std::atomic<uint64_t> next{iteration_};
   auto worker = [&](int t) {
     std::mt19937_64& rng = rngs_[t];
+    std::uniform_real_distribution<double> unit(0.0, 1.0);
     for (uint64_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < end;) {
       const Deal deal = dealer_.deal(rng);
-      traverse(tree_.root(), static_cast<int>(i % 2), deal, rng);
+      // Extra random draws happen only when an option is on, so defaults stay bit-identical.
+      Pass pass{static_cast<int>(i % 2), false, 1.0};
+      if (i >= cfg_.prune_after) pass.prune = unit(rng) < cfg_.prune_prob;
+      if (cfg_.strategy_every > 1)
+        pass.strategy_weight = unit(rng) * cfg_.strategy_every < 1.0 ? cfg_.strategy_every : 0.0;
+      traverse(tree_.root(), pass, deal, rng);
     }
   };
   if (cfg_.threads == 1) {

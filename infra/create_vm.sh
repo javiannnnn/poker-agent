@@ -13,5 +13,5 @@ g compute instances create "$INSTANCE" --zone="$ZONE" \
   --boot-disk-size="${DISK_GB}GB" --boot-disk-type=pd-balanced \
   --scopes=storage-rw \
   --metadata-from-file="startup-script=$INFRA_DIR/startup.sh" \
-  --metadata="pk-bucket=$BUCKET,pk-run=$RUN,pk-abs=$ABS,pk-betting=$BETTING,pk-threads=$THREADS,pk-max-hours=$MAX_HOURS,pk-src-sha=$sha"
+  --metadata="pk-bucket=$BUCKET,pk-run=$RUN,pk-abs=$ABS,pk-betting=$BETTING,pk-threads=$THREADS,pk-max-hours=$MAX_HOURS,pk-src-sha=$sha,pk-train-flags=${TRAIN_FLAGS:-}"
 echo "created $INSTANCE; now run: python -m poker_agent.cloud_watch --config $CONFIG"

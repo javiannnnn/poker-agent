@@ -163,3 +163,18 @@ def test_preflight_passes_with_enough_quota(env):
     env["FAKE_C2D"] = "96"
     r = sh(env, "preflight.sh")
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_create_vm_passes_train_flags(env):
+    repo, _ = git_repo(env["tmp"])
+    env["FAKE_LS_OK"] = "1"
+    cfg = Path(env["CONFIG"])
+    cfg.write_text(cfg.read_text() + 'TRAIN_FLAGS="--prune-after 0 --strategy-every 8"\n')
+    assert sh(env, "create_vm.sh", cwd=repo).returncode == 0
+    assert "pk-train-flags=--prune-after 0 --strategy-every 8" in log(env)
+
+
+def test_startup_builds_native_and_appends_train_flags():
+    text = (INFRA / "startup.sh").read_text()
+    assert "-DPK_NATIVE=ON" in text
+    assert "$TRAIN_FLAGS" in text.split("TRAIN_CMD=", 1)[1].splitlines()[0]
