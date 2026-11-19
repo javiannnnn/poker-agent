@@ -22,32 +22,38 @@ Post = Callable[[str, dict], dict]
 
 
 class TransientHTTPError(Exception):
-    """429, 5xx, timeout or connection failure: safe to retry later."""
+    """5xx, timeout or connection failure: the request may or may not have been applied."""
+
+
+class RateLimitedError(TransientHTTPError):
+    """HTTP 429: the server rejected the request unprocessed, so any request may be retried."""
 
 
 class SlumbotError(Exception):
-    """The server answered with an error_msg."""
+    """The server answered with an error_msg (or an unusable non-JSON 4xx)."""
 
     def __init__(self, message: str, response: dict):
         super().__init__(message)
         self.response = response
 
 
-def requests_post(base_url: str = BASE_URL, timeout: float = REQUEST_TIMEOUT_S) -> Post:
-    session = requests.Session()
+def requests_post(base_url: str = BASE_URL, timeout: float = REQUEST_TIMEOUT_S,
+                  session=None) -> Post:
+    session = session or requests.Session()
 
     def post(path: str, body: dict) -> dict:
         try:
             r = session.post(base_url + path, json=body, timeout=timeout)
         except (requests.Timeout, requests.ConnectionError) as e:
             raise TransientHTTPError(str(e)) from e
-        if r.status_code == 429 or r.status_code >= 500:
+        if r.status_code == 429:
+            raise RateLimitedError("HTTP 429")
+        if r.status_code >= 500:
             raise TransientHTTPError(f"HTTP {r.status_code}")
         try:
             return r.json()
         except ValueError:
-            r.raise_for_status()
-            raise
+            raise SlumbotError(f"HTTP {r.status_code}: non-JSON response", {}) from None
 
     return post
 
@@ -79,19 +85,29 @@ class SlumbotClient:
         return True
 
     def new_hand(self) -> dict:
-        body = {"token": self._token} if self._token else {}
-        return self._request("/api/new_hand", body)
+        if not self._token:
+            return self._request("/api/new_hand", {})
+        try:
+            return self._request("/api/new_hand", {"token": self._token})
+        except SlumbotError:
+            # Most likely an expired token: start a fresh session once.
+            self._token = None
+            self.login_from_env()
+            return self._request("/api/new_hand", {"token": self._token} if self._token else {})
 
     def act(self, incr: str) -> dict:
-        return self._request("/api/act", {"token": self._token, "incr": incr})
+        # Not idempotent: a timed-out act may have been applied, so only 429s are retried.
+        return self._request("/api/act", {"token": self._token, "incr": incr},
+                             retry_on=RateLimitedError)
 
-    def _request(self, path: str, body: dict) -> dict:
+    def _request(self, path: str, body: dict,
+                 retry_on: type[Exception] = TransientHTTPError) -> dict:
         for attempt in range(MAX_TRIES):
             self._wait_for_gap()
             try:
                 response = self._post(path, body)
-            except TransientHTTPError:
-                if attempt == MAX_TRIES - 1:
+            except TransientHTTPError as e:
+                if attempt == MAX_TRIES - 1 or not isinstance(e, retry_on):
                     raise
                 self._sleep(min(2.0**attempt, MAX_BACKOFF_S))
                 continue

@@ -95,3 +95,46 @@ def test_run_session_stops_after_consecutive_errors(tmp_path):
                         out=lambda *_: None)
     assert stats.errors == 5
     assert stats.hands == 0
+
+
+# --- final-review fixes ---
+
+
+def test_null_winnings_mid_hand_keeps_playing():
+    hand = normal_hand(100)
+    hand[1]["winnings"] = None
+    client = FakeClient([hand])
+    rec = play_hand(client, CheckCallBot())
+    assert client.acts == ["c", "k"]
+    assert rec["winnings"] == 100
+
+
+def test_non_integer_winnings_is_protocol_error(tmp_path):
+    hand = normal_hand()
+    hand[2]["winnings"] = "abc"
+    stats = run_session(FakeClient([hand]), CheckCallBot(), hands=1,
+                        log=HandLog(tmp_path / "x.jsonl"), out=lambda *_: None)
+    assert stats.errors == 1
+
+
+def test_terminal_action_without_winnings_is_protocol_error():
+    hand = normal_hand()[:1] + [{"action": "f", "board": []}]
+    client = FakeClient([hand])
+    client.hands[0][0]["action"] = ""
+    rec = play_hand(client, CheckCallBot())
+    assert "ProtocolError" in rec["error"]
+    assert client.acts == ["c"]
+
+
+def test_http_error_is_recorded_not_raised():
+    import requests
+    hand = normal_hand()[:1] + [requests.HTTPError("boom")]
+    rec = play_hand(FakeClient([hand]), CheckCallBot())
+    assert "HTTPError" in rec["error"]
+
+
+def test_token_is_not_logged():
+    rec = play_hand(FakeClient([[{"token": "secret", "action": "f", "client_pos": 0,
+                                   "hole_cards": ["As", "Kd"], "board": [], "winnings": 50}]]),
+                    CheckCallBot())
+    assert "token" not in rec["raw"]

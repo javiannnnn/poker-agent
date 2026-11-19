@@ -10,6 +10,8 @@ import time
 from dataclasses import dataclass
 from typing import Callable
 
+import requests
+
 from poker_agent import _pk
 from poker_agent.bots import BOTS, Bot, Observation, seat_from_client_pos
 from poker_agent.hand_log import HandLog
@@ -49,21 +51,26 @@ def play_hand(client, bot: Bot) -> dict:
         record["hole_cards"] = r["hole_cards"]
         seat = seat_from_client_pos(r["client_pos"])
         hole = _cards(r["hole_cards"])
-        while "winnings" not in r:
+        while r.get("winnings") is None:
             state = _pk.parse_action_string(r["action"])
+            if state.is_terminal():
+                raise ProtocolError(f"hand over at {r['action']!r} but no winnings reported")
             if state.to_act() != seat:
                 raise ProtocolError(f"seat mismatch: engine says seat {state.to_act()} to act "
                                     f"at {r['action']!r}, we are seat {seat}")
             obs = Observation(seat=seat, hole=hole, board=_cards(r.get("board")), state=state)
             r = client.act(bot.act(obs))
+        if not isinstance(r["winnings"], int) or isinstance(r["winnings"], bool):
+            raise ProtocolError(f"non-integer winnings {r['winnings']!r}")
         record["winnings"] = r["winnings"]
-    except (SlumbotError, TransientHTTPError, ProtocolError, ValueError, KeyError) as e:
+    except (SlumbotError, TransientHTTPError, ProtocolError, ValueError, KeyError,
+            requests.RequestException) as e:
         record["error"] = f"{type(e).__name__}: {e}"
-        r = getattr(e, "response", None) or r
+        r = getattr(e, "response", None) if isinstance(getattr(e, "response", None), dict) else r
     record["action"] = r.get("action")
     record["board"] = r.get("board") or []
     record["bot_hole_cards"] = r.get("bot_hole_cards")
-    record["raw"] = r
+    record["raw"] = {k: v for k, v in r.items() if k != "token"}  # token is a credential
     return record
 
 

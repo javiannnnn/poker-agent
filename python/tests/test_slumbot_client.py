@@ -111,3 +111,63 @@ def test_login_from_env_adopts_token(monkeypatch):
     assert client.login_from_env() is True
     assert post.calls == [("/api/login", {"username": "u", "password": "p"})]
     assert client.token == "L"
+
+
+# --- final-review fixes ---
+
+from poker_agent.slumbot_client import RateLimitedError, requests_post
+
+
+def test_expired_token_on_new_hand_retries_without_token():
+    post = FakePost({"token": "T1"}, {"error_msg": "Invalid token"}, {"token": "T2"})
+    client, _ = make(post)
+    client.new_hand()
+    assert client.new_hand() == {"token": "T2"}
+    assert post.calls[1][1] == {"token": "T1"}
+    assert post.calls[2] == ("/api/new_hand", {})
+
+
+def test_act_is_not_retried_after_timeout():
+    post = FakePost(TransientHTTPError("timeout"), {})
+    client, _ = make(post)
+    with pytest.raises(TransientHTTPError):
+        client.act("c")
+    assert len(post.calls) == 1
+
+
+def test_act_is_retried_after_rate_limit():
+    post = FakePost(RateLimitedError("429"), {"action": "c"})
+    client, _ = make(post)
+    assert client.act("c") == {"action": "c"}
+    assert len(post.calls) == 2
+
+
+class FakeResponse:
+    def __init__(self, status, body=None):
+        self.status_code = status
+        self._body = body
+
+    def json(self):
+        if self._body is None:
+            raise ValueError("not json")
+        return self._body
+
+
+class FakeSession:
+    def __init__(self, response):
+        self.response = response
+
+    def post(self, url, json, timeout):
+        return self.response
+
+
+def test_non_json_4xx_becomes_slumbot_error():
+    post = requests_post(session=FakeSession(FakeResponse(403)))
+    with pytest.raises(SlumbotError, match="HTTP 403"):
+        post("/api/new_hand", {})
+
+
+def test_429_becomes_rate_limited_error():
+    post = requests_post(session=FakeSession(FakeResponse(429)))
+    with pytest.raises(RateLimitedError):
+        post("/api/act", {})
