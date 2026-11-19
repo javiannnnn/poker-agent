@@ -31,6 +31,9 @@ file(GLOB PK_ABSTRACTION_SOURCES CONFIGURE_DEPENDS cpp/abstraction/*.cpp)
 add_library(pk_abstraction STATIC ${PK_ABSTRACTION_SOURCES})
 target_link_libraries(pk_abstraction PUBLIC pk_engine OpenMP::OpenMP_CXX PRIVATE hand_isomorphism)
 
+add_executable(pk_build_abstraction cpp/tools/build_abstraction.cpp)
+target_link_libraries(pk_build_abstraction PRIVATE pk_abstraction)
+
 enable_testing()
 file(GLOB PK_TEST_SOURCES CONFIGURE_DEPENDS cpp/tests/*_test.cpp)
 add_executable(pk_tests ${PK_TEST_SOURCES})
