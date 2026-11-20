@@ -17,6 +17,7 @@ from dataclasses import dataclass
 
 from poker_agent import _pk
 from poker_agent.bots import BOTS, BlueprintBot, Bot, Observation
+from poker_agent.notify import Telegram
 
 BIG_BLIND = 100
 BOARD_LEN = [0, 3, 4, 5]
@@ -76,10 +77,15 @@ def main() -> None:
     p.add_argument("--b", required=True)
     p.add_argument("--deals", type=int, default=10000)
     p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--notify", metavar="CONFIG", help="also send the result to Telegram "
+                   "(TELEGRAM_TOKEN / TELEGRAM_CHAT_ID from this config.env or the environment)")
     args = p.parse_args()
     r = play_mirrored(make_bot(args.a), make_bot(args.b), args.deals, args.seed)
-    print(f"{args.a} vs {args.b}: {r.bb_per_100:+.2f} ± {r.ci95:.2f} bb/100 "
-          f"over {2 * r.deals} hands ({r.a_chips:+d} chips)")
+    line = (f"{args.a} vs {args.b}: {r.bb_per_100:+.2f} ± {r.ci95:.2f} bb/100 "
+            f"over {2 * r.deals} hands ({r.a_chips:+d} chips)")
+    print(line, flush=True)
+    if args.notify:
+        Telegram.from_config(args.notify).send(f"match (seed {args.seed}): {line}")
 
 
 if __name__ == "__main__":

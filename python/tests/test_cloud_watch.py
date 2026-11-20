@@ -1,6 +1,7 @@
 import json
 
-from poker_agent.cloud_watch import CapacityError, WatchConfig, load_config, poll_once
+from poker_agent.cloud_watch import (CapacityError, ProgressPinger, WatchConfig, load_config, poll_once,
+                                     progress_message)
 
 CFG = WatchConfig(project="p", zone="us-central1-a", instance="pk-train", bucket="b", run="r",
                   max_hours=10, price=0.91)
@@ -86,3 +87,42 @@ def test_load_config_reads_infra_env(tmp_path):
                  "PRICE=0.91\nMACHINE=c2d-highmem-56\n")
     assert load_config(p) == WatchConfig(project="p", zone="us-central1-a", instance="pk-train",
                                          bucket="b", run="r", max_hours=110, price=0.91)
+
+
+TRAIN_LOG = ("[checkpoint] iteration 404254246555, elapsed 46074.2 s, 6.38235e+06 it/s, nonfinite 0\n"
+             "[checkpoint] iteration 410476243563, elapsed 46975.9 s, 6.39229e+06 it/s, nonfinite 0\n")
+
+
+def test_progress_message_reports_last_checkpoint_and_budget():
+    gc = FakeGcloud(files={**ledger(2), "gs://b/runs/r/train.log": TRAIN_LOG})
+    msg = progress_message(gc, CFG, "running")
+    assert "[r] running" in msg
+    assert "2.0/10 h used, ~$1.82 spent" in msg
+    assert "iteration 410,476,243,563, 6.39M it/s, nonfinite 0" in msg
+
+
+def test_progress_message_without_log():
+    assert "no checkpoint" in progress_message(FakeGcloud(files=ledger(0)), CFG, "running")
+
+
+class Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+
+def test_pinger_sends_at_start_then_every_interval_and_on_final():
+    sent, clock = [], Clock()
+    pinger = ProgressPinger(sent.append, every_hours=6, clock=clock)
+    for t, result in [(0, "running"), (3, "running"), (5.9, "started"), (6, "running"), (7, "done")]:
+        clock.t = t * 3600
+        pinger.maybe_send(result, lambda r=result: r)
+    assert sent == ["running", "running", "done"]
+
+
+def test_pinger_swallows_send_errors():
+    def boom(_):
+        raise OSError("network down")
+    ProgressPinger(boom, clock=Clock()).maybe_send("running", lambda: "x")

@@ -9,13 +9,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import time
 from dataclasses import dataclass
 
 from poker_agent.cloud_run import read_env
+from poker_agent.notify import Telegram
 
 CAP_SLACK_HOURS = 0.25
+PROGRESS_EVERY_HOURS = 6
+FINAL_RESULTS = ("done", "error", "stopped-at-cap")
+CHECKPOINT_RE = re.compile(r"\[checkpoint\] iteration (\d+), elapsed [\d.e+]+ s, ([\d.e+]+) it/s, nonfinite (\d+)")
 
 
 class CapacityError(RuntimeError):
@@ -69,6 +74,37 @@ def poll_once(gc, cfg: WatchConfig) -> str:
     return "waiting"  # PROVISIONING, STAGING, STOPPING, SUSPENDING, ...
 
 
+def progress_message(gc, cfg: WatchConfig, result: str) -> str:
+    """Status line for Telegram: last checkpoint from train.log, budget used and spend."""
+    h = used_hours(gc, cfg)
+    lines = [f"[{cfg.run}] {result}",
+             f"{h:.1f}/{cfg.max_hours:g} h used, ~${h * cfg.price:.2f} spent"]
+    found = CHECKPOINT_RE.findall(gc.cat(f"{cfg.prefix}/train.log") or "")
+    if found:
+        it, rate, nonfinite = found[-1]
+        lines.append(f"checkpoint: iteration {int(it):,}, {float(rate) / 1e6:.2f}M it/s, nonfinite {nonfinite}")
+    else:
+        lines.append("no checkpoint in train.log yet")
+    return "\n".join(lines)
+
+
+class ProgressPinger:
+    """Sends a progress message at startup, every `every_hours`, and on a final result."""
+
+    def __init__(self, send, every_hours: float = PROGRESS_EVERY_HOURS, clock=time.monotonic):
+        self.send, self.every, self.clock = send, every_hours * 3600, clock
+        self.last: float | None = None
+
+    def maybe_send(self, result: str, message) -> None:
+        now = self.clock()
+        if result in FINAL_RESULTS or self.last is None or now - self.last >= self.every:
+            self.last = now
+            try:
+                self.send(message())
+            except Exception as e:  # noqa: BLE001 - a notification must never stop the watcher
+                print(f"progress ping failed: {type(e).__name__}: {e}", flush=True)
+
+
 class Gcloud:
     def __init__(self, project: str):
         self.project = project
@@ -103,6 +139,7 @@ def main() -> None:
     args = p.parse_args()
     cfg = load_config(args.config)
     gc = Gcloud(cfg.project)
+    pinger = ProgressPinger(Telegram.from_config(args.config).send)
     while True:
         try:
             result = poll_once(gc, cfg)
@@ -111,6 +148,7 @@ def main() -> None:
         h = used_hours(gc, cfg)
         print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {result:15} {h:7.2f}/{cfg.max_hours:g} h  "
               f"~{h * cfg.price:6.2f} spent", flush=True)
+        pinger.maybe_send(result, lambda: progress_message(gc, cfg, result))
         if result in ("done", "error"):
             return
         time.sleep(args.every)

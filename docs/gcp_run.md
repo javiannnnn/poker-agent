@@ -108,3 +108,26 @@ Third snapshot (iteration 361,037,458,426, at `gs://$BUCKET/snapshots/medium1000
 - 33% more iterations gives no difference these matches can detect (under about 2 bb/100).
   Comparisons need checkpoints far apart, ideally the final one.
 - Two `medium1000` bots in one match peak at 9.7 GB resident.
+
+## Telegram notifications
+
+`TELEGRAM_TOKEN` and `TELEGRAM_CHAT_ID` in `infra/config.env` turn on three senders (see `poker_agent/notify.py`):
+
+- **`pk-watch`** sends a progress message when it starts, every 6 hours, and on `done`, `error` or `stopped-at-cap`.
+  The message gives hours used out of the budget, the spend, and the last `[checkpoint]` line of `train.log`.
+  - `pk-watch` has no public IP, so it reaches `api.telegram.org` through Cloud NAT (`pk-nat` on router `pk-router`, us-central1).
+  - `pk-train` keeps its external IP and doesn't use the NAT.
+- **`match.py --notify infra/config.env`** sends the result line when the match finishes.
+- **`python -m poker_agent.auto_eval --config infra/config.env`** runs in WSL on the laptop. It only pings while the laptop is awake.
+  - It polls `gs://$BUCKET/snapshots/` and plays every new snapshot, one match at a time, against `small-v1` (2 × 100,000 deals), the baselines, and the previously evaluated snapshot. It pings each result.
+  - Once the run is `DONE`, it copies the final checkpoint to `snapshots/$RUN-final` and evaluates that too.
+  - Its state is kept in `~/.cache/poker_agent/auto_eval_state.json`. On first start, snapshots that already exist are marked as evaluated.
+
+Redeploying the watcher onto new source, right after a checkpoint (there is no restart protection while it reboots):
+
+```sh
+infra/stage.sh                                   # needs a committed tree
+gcloud storage cp infra/config.env gs://$BUCKET/watch/config.env
+gcloud compute instances add-metadata pk-watch --zone=$ZONE --metadata=pk-src-sha=$(git rev-parse --short=12 HEAD)
+gcloud compute instances reset pk-watch --zone=$ZONE
+```
