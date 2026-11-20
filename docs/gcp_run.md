@@ -56,3 +56,28 @@ Setup:
   - `pk-watch` logged `started` at 11:03:08;
   - `pk-train` was `RUNNING` at 11:03:43.
 - So the custom role (`compute.instances.get/start/stop`) is enough, and Private Google Access works.
+
+### Mid-run snapshot evaluation (2026-11-20)
+
+- **Snapshot:** iteration 253,383,035,862 (about 544 per infoset-action), 13.9 h into the
+  budget. It was copied server-side to `gs://$BUCKET/snapshots/medium1000-v1/checkpoint.bin`
+  first, because a direct download of the live `checkpoint.bin` stalled when the VM overwrote it mid-transfer.
+- **Matches:** `match.py` with per-bot specs (`blueprint:<dir>@<abs>@<betting>`, `b977006`).
+- **Memory:** loading peaks at 5.8 GB resident, so WSL needs more than its default limit
+  (raised to 12 GB in `.wslconfig`).
+
+| Opponent | Deals (hands) | bb/100 | 95% CI |
+|---|---|---|---|
+| `small-v1`, seed 1 | 100,000 (200,000) | +11.41 | ± 5.74 |
+| `small-v1`, seed 2 | 100,000 (200,000) | +9.72 | ± 5.66 |
+| `checkcall` | 10,000 (20,000) | +226.10 | ± 23.45 |
+| `potbet` | 10,000 (20,000) | +342.78 | ± 80.45 |
+| `equity` | 10,000 (20,000) | +139.07 | ± 39.32 |
+
+Reading:
+- Pooled, the snapshot beats `small-v1` by about +10.6 ± 4.0 bb/100.
+- Each seed alone already meets the Task 7 gate (200,000 hands, CI excluding 0), and all
+  baselines are beaten.
+- Against `potbet` and `equity`, the margin is smaller than `small-v1`'s (+481, +198). An
+  equilibrium-style strategy isn't built to maximise winnings against weak bots, and the
+  `medium` tree differs, so this is not a warning sign. The final checkpoint gets the same table.
