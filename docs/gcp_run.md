@@ -81,3 +81,16 @@ Reading:
 - Against `potbet` and `equity`, the margin is smaller than `small-v1`'s (+481, +198). An
   equilibrium-style strategy isn't built to maximise winnings against weak bots, and the
   `medium` tree differs, so this is not a warning sign. The final checkpoint gets the same table.
+
+Second snapshot (iteration 270,966,660,425, at `gs://$BUCKET/snapshots/medium1000-v1-2/`), with the same matches:
+
+| Opponent | Deals (hands) | bb/100 | 95% CI |
+|---|---|---|---|
+| `small-v1`, seed 1 | 100,000 (200,000) | +10.08 | ± 5.79 |
+| `small-v1`, seed 2 | 100,000 (200,000) | +9.06 | ± 5.67 |
+| `checkcall` | 10,000 (20,000) | +220.56 | ± 23.54 |
+| `potbet` | 10,000 (20,000) | +338.33 | ± 80.53 |
+| `equity` | 10,000 (20,000) | +136.74 | ± 39.19 |
+
+Pooled against `small-v1`: about +9.6 ± 4.0. This is no different from the first snapshot,
+as expected: it is only 7% more iterations, and matches can't resolve changes under about 3–4 bb/100.
