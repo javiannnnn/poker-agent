@@ -94,3 +94,17 @@ Second snapshot (iteration 270,966,660,425, at `gs://$BUCKET/snapshots/medium100
 
 Pooled against `small-v1`: about +9.6 ± 4.0. This is no different from the first snapshot,
 as expected: it is only 7% more iterations, and matches can't resolve changes under about 3–4 bb/100.
+
+Third snapshot (iteration 361,037,458,426, at `gs://$BUCKET/snapshots/medium1000-v1-3/`):
+
+| Opponent | Deals (hands) | bb/100 | 95% CI |
+|---|---|---|---|
+| `small-v1`, seed 1 | 100,000 (200,000) | +12.65 | ± 5.75 |
+| `small-v1`, seed 2 | 100,000 (200,000) | +8.13 | ± 5.65 |
+| Second snapshot, seed 1 | 100,000 (200,000) | +0.30 | ± 2.42 |
+| Second snapshot, seed 2 | 100,000 (200,000) | +0.55 | ± 2.56 |
+
+- Pooled: about +10.4 ± 4.0 against `small-v1`, and about +0.4 ± 1.8 against the second snapshot.
+- 33% more iterations gives no difference these matches can detect (under about 2 bb/100).
+  Comparisons need checkpoints far apart, ideally the final one.
+- Two `medium1000` bots in one match peak at 9.7 GB resident.
