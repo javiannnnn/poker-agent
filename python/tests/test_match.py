@@ -1,7 +1,7 @@
 import random
 
 from poker_agent.bots import CheckCallBot, EquityBot
-from poker_agent.match import make_bot, play_deal, play_mirrored
+from poker_agent.match import blueprint_args, make_bot, play_deal, play_mirrored
 
 
 class FoldBot:
@@ -44,3 +44,14 @@ def test_rates_are_per_hand():
 
 def test_make_bot_parses_names():
     assert make_bot("checkcall").name == "checkcall"
+
+
+def test_blueprint_spec_uses_env_defaults(monkeypatch):
+    monkeypatch.setenv("PK_ABSTRACTION_DIR", "/abs/env")
+    monkeypatch.delenv("PK_BETTING", raising=False)
+    assert blueprint_args("blueprint:/bp") == ("/bp", "/abs/env", "small")
+
+
+def test_blueprint_spec_overrides_abstraction_and_betting(monkeypatch):
+    monkeypatch.delenv("PK_ABSTRACTION_DIR", raising=False)
+    assert blueprint_args("blueprint:/bp@/abs/m1000@medium") == ("/bp", "/abs/m1000", "medium")

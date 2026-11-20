@@ -3,7 +3,8 @@
 Each deal is played twice with seats swapped, cancelling most card luck.
 
 Usage: python -m poker_agent.match --a blueprint --b equity --deals 10000 --seed 1
-       (bot spec "blueprint:<dir>" loads that blueprint with PK_ABSTRACTION_DIR / PK_BETTING)
+       (bot spec "blueprint:<dir>" loads that blueprint with PK_ABSTRACTION_DIR / PK_BETTING;
+        "blueprint:<dir>@<abstraction_dir>@<betting>" sets them per bot)
 """
 
 from __future__ import annotations
@@ -55,10 +56,17 @@ def play_mirrored(a: Bot, b: Bot, deals: int, seed: int) -> MatchResult:
                        bb_per_100=total_chips / BIG_BLIND / (2 * deals) * 100, ci95=ci)
 
 
+def blueprint_args(spec: str) -> tuple[str, str, str]:
+    """(blueprint_dir, abstraction_dir, betting) from "blueprint:<dir>[@<abs>@<betting>]"."""
+    parts = spec.split(":", 1)[1].split("@")
+    if len(parts) == 3:
+        return parts[0], parts[1], parts[2]
+    return parts[0], os.environ["PK_ABSTRACTION_DIR"], os.environ.get("PK_BETTING", "small")
+
+
 def make_bot(spec: str) -> Bot:
     if spec.startswith("blueprint:"):
-        return BlueprintBot(spec.split(":", 1)[1], os.environ["PK_ABSTRACTION_DIR"],
-                            os.environ.get("PK_BETTING", "small"))
+        return BlueprintBot(*blueprint_args(spec))
     return BOTS[spec]()
 
 
