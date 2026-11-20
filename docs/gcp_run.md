@@ -131,3 +131,17 @@ gcloud storage cp infra/config.env gs://$BUCKET/watch/config.env
 gcloud compute instances add-metadata pk-watch --zone=$ZONE --metadata=pk-src-sha=$(git rev-parse --short=12 HEAD)
 gcloud compute instances reset pk-watch --zone=$ZONE
 ```
+
+### Bot commands
+
+`auto_eval` is the bot's only `getUpdates` listener: Telegram allows one per bot. It answers only `TELEGRAM_CHAT_ID`.
+While `auto_eval` is down, commands get no reply; the 6-hourly pushes from `pk-watch` continue.
+
+| Command | Effect |
+|---|---|
+| `/status` | Watcher-style progress (hours, spend, last checkpoint), plus the evaluation state |
+| `/eval` | Server-side copy of the live checkpoint to `snapshots/$RUN-<n+1>`, which is then evaluated next |
+| `/eval <name>` | Queues a re-run of an existing snapshot. Matches never run concurrently |
+| `/help` | Lists the commands |
+
+On start, the listener skips pending messages, so a restart doesn't replay an old `/eval`.

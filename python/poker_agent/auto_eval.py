@@ -8,20 +8,28 @@ checkpoint is copied to snapshots/<RUN>-final and evaluated the same way.
 On first start, snapshots that already exist are recorded as evaluated (--include-existing
 evaluates them instead).
 
+It also answers Telegram commands from the owner's chat (see tg_commands): /status, /eval
+(snapshot the live checkpoint now and evaluate it), /eval <name> (re-run a snapshot).
+
 Usage: python -m poker_agent.auto_eval --config infra/config.env [--every 900]
 """
 from __future__ import annotations
 
 import argparse
 import json
+import queue
+import re
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from poker_agent import cloud_watch
 from poker_agent.cloud_run import read_env
 from poker_agent.notify import Telegram
+from poker_agent.tg_commands import Commands, listen
 
 CACHE = Path.home() / ".cache/poker_agent"
 SMALL_V1 = f"blueprint:{CACHE}/blueprints/small-v1@{CACHE}/abstraction/small@small"
@@ -49,6 +57,13 @@ def snapshot_names(ls_output: str, bucket: str) -> list[str]:
                   if line.startswith(head) and line.endswith("/") and line != head)
 
 
+def next_snapshot_name(run: str, names: list[str]) -> str:
+    """<run>-<n+1>, where the bare <run> snapshot counts as 1."""
+    pat = re.compile(rf"^{re.escape(run)}(?:-(\d+))?$")
+    nums = [int(m.group(1) or 1) for m in map(pat.match, names) if m]
+    return f"{run}-{max(nums, default=0) + 1}"
+
+
 class State:
     def __init__(self, path: Path):
         self.path = path
@@ -67,6 +82,9 @@ class Job:
         self.project, self.bucket, self.run = e["PROJECT"], e["BUCKET"], e["RUN"]
         self.abs_dir, self.betting = CACHE / "abstraction" / e["ABS"], e["BETTING"]
         self.tg = Telegram.from_config(config)
+        self.current: str | None = None  # "name: match i/n" while evaluating
+        self.requests: queue.Queue[str] = queue.Queue()
+        self.wake = threading.Event()
 
     def g(self, *args: str, check: bool = True) -> subprocess.CompletedProcess:
         return subprocess.run(["gcloud", *args, f"--project={self.project}"], capture_output=True,
@@ -88,6 +106,33 @@ class Job:
             return
         self.g("storage", "cp", f"{run_prefix}/checkpoint.bin", final)
 
+    def snapshot_now(self) -> str:
+        """Server-side copy of the live checkpoint (a direct download can stall mid-overwrite)."""
+        name = next_snapshot_name(self.run, self.list_snapshots())
+        self.g("storage", "cp", f"gs://{self.bucket}/runs/{self.run}/checkpoint.bin",
+               f"gs://{self.bucket}/snapshots/{name}/checkpoint.bin")
+        return name
+
+    def request(self, name: str | None) -> str:
+        """Called from the listener thread: queue an evaluation (None = snapshot the live run now)."""
+        if name is None:
+            name = self.snapshot_now()  # the main loop picks it up as a new snapshot
+            msg = f"created snapshot {name}; evaluating it next"
+        else:
+            self.requests.put(name)
+            msg = f"queued re-run of {name}"
+        self.wake.set()
+        return msg + (f" (busy with {self.current}, it starts after that)" if self.current else "")
+
+    def status(self, state: State) -> str:
+        cfg = cloud_watch.load_config(self.config)
+        lines = [cloud_watch.progress_message(cloud_watch.Gcloud(cfg.project), cfg, "status"),
+                 f"eval: {self.current or 'idle'}",
+                 f"last evaluated: {state.evaluated[-1] if state.evaluated else 'none'}"]
+        if self.requests.qsize():
+            lines.append(f"queued re-runs: {self.requests.qsize()}")
+        return "\n".join(lines)
+
     def download(self, name: str) -> None:
         dest = CACHE / "blueprints" / name
         if not (dest / "checkpoint.bin").exists():
@@ -96,13 +141,16 @@ class Job:
                    str(dest / "checkpoint.bin"))
 
     def evaluate(self, name: str, prev: str | None, log_dir: Path) -> None:
+        self.current = f"{name}: downloading"
         self.tg.send(f"[eval] {name}: downloading and starting matches")
         self.download(name)
         if prev:
             self.download(prev)
         lines = []
         log = log_dir / f"auto_eval_{name}.log"
-        for m in battery(self.spec(prev) if prev else None):
+        matches = battery(self.spec(prev) if prev else None)
+        for i, m in enumerate(matches, 1):
+            self.current = f"{name}: match {i}/{len(matches)}"
             cmd = [sys.executable, "-m", "poker_agent.match", "--a", self.spec(name), "--b", m.b,
                    "--deals", str(m.deals), "--seed", str(m.seed)]
             r = subprocess.run(cmd, capture_output=True, text=True)
@@ -112,8 +160,19 @@ class Job:
             with log.open("a") as f:
                 f.write(f"seed {m.seed}: {result}\n")
             lines.append(f"seed {m.seed}: {short}")
-            self.tg.send(f"[eval] {name}\nseed {m.seed}: {short}")
+            self.tg.send(f"[eval] {name} ({i}/{len(matches)})\nseed {m.seed}: {short}")
         self.tg.send(f"[eval] {name} finished\n" + "\n".join(lines))
+
+    def run_one(self, name: str, prev: str | None, state: State, log_dir: Path) -> None:
+        try:
+            self.evaluate(name, prev, log_dir)
+        except subprocess.CalledProcessError as e:  # gcloud failed: retry next poll
+            self.tg.send(f"[eval] {name}: gcloud failed, will retry: {(e.stderr or '')[-200:]}")
+            return
+        finally:
+            self.current = None
+        if name not in state.evaluated:
+            state.add(name)
 
 
 def main() -> None:
@@ -129,19 +188,23 @@ def main() -> None:
     if not args.state.exists() and not args.include_existing:
         for name in job.list_snapshots():
             state.add(name)
-    job.tg.send(f"[eval] watching gs://{job.bucket}/snapshots/ ({len(state.evaluated)} already evaluated)")
+    if job.tg.enabled:
+        cmds = Commands(job.tg.chat_id, lambda: job.status(state), job.request, job.list_snapshots)
+        threading.Thread(target=listen, args=(job.tg, cmds), daemon=True).start()
+    job.tg.send(f"[eval] watching gs://{job.bucket}/snapshots/ ({len(state.evaluated)} already "
+                "evaluated). Commands: /status /eval /help")
     while True:
+        job.wake.clear()
+        while not job.requests.empty():
+            name = job.requests.get()
+            earlier = [n for n in state.evaluated if n != name]
+            job.run_one(name, earlier[-1] if earlier else None, state, args.log_dir)
         job.snapshot_final_if_done()
         for name in job.list_snapshots():
             if name not in state.evaluated:
-                try:
-                    job.evaluate(name, state.evaluated[-1] if state.evaluated else None, args.log_dir)
-                except subprocess.CalledProcessError as e:  # gcloud failed: retry next poll
-                    job.tg.send(f"[eval] {name}: gcloud failed, will retry: {(e.stderr or '')[-200:]}")
-                    continue
-                state.add(name)
+                job.run_one(name, state.evaluated[-1] if state.evaluated else None, state, args.log_dir)
         print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} evaluated {len(state.evaluated)}", flush=True)
-        time.sleep(args.every)
+        job.wake.wait(args.every)
 
 
 if __name__ == "__main__":

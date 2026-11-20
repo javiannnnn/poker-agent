@@ -31,18 +31,32 @@ class Telegram:
     def enabled(self) -> bool:
         return bool(self.token and self.chat_id)
 
+    def call(self, method: str, params: dict, timeout: float | None = None) -> dict:
+        """Raw Bot API call; raises on network errors. Never put the URL in a message (token)."""
+        data = urllib.parse.urlencode(params).encode()
+        req = urllib.request.Request(f"https://api.telegram.org/bot{self.token}/{method}", data=data)
+        with urllib.request.urlopen(req, timeout=timeout or self.timeout) as r:
+            return json.load(r)
+
     def send(self, text: str) -> bool:
         """True if Telegram accepted the message. Errors never mention the URL (it holds the token)."""
         if not self.enabled:
             return False
-        data = urllib.parse.urlencode({"chat_id": self.chat_id, "text": text}).encode()
-        req = urllib.request.Request(f"https://api.telegram.org/bot{self.token}/sendMessage", data=data)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                return bool(json.load(r).get("ok"))
+            return bool(self.call("sendMessage", {"chat_id": self.chat_id, "text": text}).get("ok"))
         except Exception as e:  # noqa: BLE001 - best effort by design
             print(f"telegram send failed: {type(e).__name__}", file=sys.stderr, flush=True)
             return False
+
+    def get_updates(self, offset: int | None, wait: int = 30) -> list[dict]:
+        params = {"timeout": wait, "allowed_updates": '["message"]'}
+        if offset is not None:
+            params["offset"] = offset
+        return self.call("getUpdates", params, timeout=wait + 15).get("result", [])
+
+    def set_commands(self, commands: dict[str, str]) -> None:
+        self.call("setMyCommands", {"commands": json.dumps(
+            [{"command": c, "description": d} for c, d in commands.items()])})
 
 
 def main() -> None:
