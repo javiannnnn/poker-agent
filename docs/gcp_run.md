@@ -128,6 +128,13 @@ Third snapshot (iteration 361,037,458,426, at `gs://$BUCKET/snapshots/medium1000
     - Delete either marker to retry.
   - **Build:** `_pk` is built without `PK_NATIVE`, because an e2 VM can come back on another CPU platform after a stop.
   - **Assets:** it reads the `$ABS` and `small` abstractions, plus `gs://$BUCKET/blueprints/small-v1/checkpoint.bin`.
+- **Slumbot runs (`/slumbot [name] [hands]`) also run on `pk-eval`** (`poker_agent/slumbot_eval.py`). There is one run at a time, as one sequential session; the default is 20,000 hands, about 20 hours at about 1,000 hands per hour.
+  - **Chunks:** play happens in chunks of 400 hands. The first chunk is a 100-hand smoke test.
+  - **Storage:** the hand log is kept on the VM's disk and in `gs://$BUCKET/slumbot/<name>/`.
+  - **Snapshot evaluations come first:** they run between chunks.
+  - **Errors:** connection errors pause the run and retry every 20 minutes, and never count as a failed boot. More than 2 engine or translation errors in one chunk stop it with `FAILED`.
+  - **Changing the length:** rewrite `slumbot/<name>/target` to extend or shorten the run.
+  - **Preemptions:** `pk-watch` restarts the VM while a run is unfinished.
 - **The `pk-auto-eval` user service in WSL is now only the Telegram listener.**
   - It runs `python -m poker_agent.auto_eval --config infra/config.env`.
   - The Windows task "WSL keep-alive (poker_agent)" runs `wsl.exe -e sleep infinity` at logon, so WSL doesn't shut down while idle.
@@ -152,6 +159,7 @@ While `auto_eval` is down, commands get no reply; the 6-hourly pushes from `pk-w
 | `/status` | Watcher-style progress, the `pk-eval` state, pending snapshots and the latest results |
 | `/eval` | Server-side copy of the live checkpoint to `snapshots/$RUN-<n+1>`, then starts `pk-eval` |
 | `/eval <name>` | Deletes `evals/<name>/` and starts `pk-eval` to re-run that snapshot |
+| `/slumbot [name] [hands]` | Starts or extends a Slumbot run, by default on the latest snapshot for 20,000 hands |
 | `/help` | Lists the commands |
 
 On start, the listener skips pending messages, so a restart doesn't replay an old `/eval`.

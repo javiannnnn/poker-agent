@@ -178,3 +178,10 @@ def test_poll_eval_respects_vm_failed_marker():
     gc = FakeGcloud(status="TERMINATED")
     st = EvalStore({"snapshots/r-2/checkpoint.bin", "evals/_vm/FAILED"})
     assert poll_eval(gc, st, ECFG) == "vm-failed" and ("start", "pk-eval") not in gc.calls
+
+
+def test_poll_eval_starts_vm_for_unfinished_slumbot_run():
+    st = EvalStore({"slumbot/r-6/target", "slumbot/r-6/hands.jsonl"})
+    assert poll_eval(FakeGcloud(status="TERMINATED"), st, ECFG) == "started"
+    st_done = EvalStore({"slumbot/r-6/target", "slumbot/r-6/DONE"})
+    assert poll_eval(FakeGcloud(status="TERMINATED"), st_done, ECFG) == "idle"

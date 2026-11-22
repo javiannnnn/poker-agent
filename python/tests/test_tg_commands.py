@@ -87,3 +87,14 @@ def test_listen_skips_backlog_advances_offset_and_survives_errors():
     assert tg.offsets[:4] == [10, 10, 11, 12]
     assert tg.sent == ["STATUS", "req None"]
     assert requests == [None]  # the backlog /eval was not replayed
+
+
+def test_slumbot_command_parses_name_and_hands():
+    calls = []
+    cmds = Commands("42", lambda: "", lambda n: "", lambda: ["snap-1"],
+                    slumbot=lambda n, h: calls.append((n, h)) or "ok")
+    assert cmds.handle(msg("/slumbot")) == "ok"
+    assert cmds.handle(msg("/slumbot snap-1 5000")) == "ok"
+    assert "unknown" in cmds.handle(msg("/slumbot nope"))
+    assert "between" in cmds.handle(msg("/slumbot 10"))
+    assert calls == [(None, 20_000), ("snap-1", 5000)]

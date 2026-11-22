@@ -16,6 +16,7 @@ from dataclasses import dataclass
 
 from poker_agent.cloud_run import read_env
 from poker_agent.evals import Store, final_due, pending
+from poker_agent.slumbot_eval import active
 from poker_agent.notify import Telegram
 
 CAP_SLACK_HOURS = 0.25
@@ -83,8 +84,8 @@ def poll_eval(gc, store, cfg: WatchConfig) -> str:
         return "off"
     if store.exists("evals/_vm/FAILED"):  # written by eval_startup.sh after 3 failed boots
         return "vm-failed"
-    if not pending(store, cfg.run) and not final_due(store, cfg.run):
-        return "idle"
+    if not pending(store, cfg.run) and not final_due(store, cfg.run) and not active(store):
+        return "idle"  # (an unfinished Slumbot run is work too: restart it after a preemption)
     if gc.status(cfg.eval_instance, cfg.zone) in ("TERMINATED", "STOPPED"):
         try:
             gc.start(cfg.eval_instance, cfg.zone)

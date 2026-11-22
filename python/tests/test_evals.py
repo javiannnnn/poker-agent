@@ -139,3 +139,24 @@ def test_prune_keeps_only_needed(tmp_path):
     job, _ = make_eval(tmp_path, FakeStore(), [])
     job.prune({"r-3", "r-2"})
     assert sorted(p.name for p in (tmp_path / "blueprints").iterdir()) == ["r-2", "r-3", "small-v1"]
+
+
+def test_run_all_plays_slumbot_after_evals_and_keeps_its_bot(tmp_path):
+    st = FakeStore({**snaps("r", "r-2"), "evals/r/results.txt": "x", "slumbot/r/target": "100"})
+    played, slumbot = [], []
+
+    def play(a, m):
+        played.append(m)
+        return "x vs y: +0.00 ± 1.00 bb/100"
+
+    def play_slumbot(env, log, hands):
+        slumbot.append((env["PK_BLUEPRINT_DIR"], hands))
+        with open(log, "a") as f:
+            f.write('{"winnings": 100, "error": null}\n' * hands)
+        return 0
+
+    job = CloudEval(st, RUN, tmp_path, "medium1000", "medium", lambda m: None, play, play_slumbot,
+                    sleep=lambda s: None)
+    assert job.run_all() == 1
+    assert len(played) == 7 and slumbot == [(str(tmp_path / "blueprints" / "r"), 100)]
+    assert "slumbot/r/DONE" in st.files

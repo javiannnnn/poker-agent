@@ -36,6 +36,7 @@ if [ ! -f "$STATE/deps" ]; then
   apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -yq build-essential cmake ninja-build python3-dev
   touch "$STATE/deps"
 fi
+python3 -c "import requests" 2>/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -yq python3-requests
 SRC="/opt/pke/src-$SHA"
 if ! ls "$SRC"/python/poker_agent/_pk*.so >/dev/null 2>&1; then
   rm -rf "$SRC" && mkdir -p "$SRC"

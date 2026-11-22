@@ -9,19 +9,24 @@ Usage: python3 -m poker_agent.cloud_eval --config /etc/pke.env --data /data
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from poker_agent.cloud_run import read_env
 from poker_agent.evals import MAX_ATTEMPTS, Store, battery, final_due, pending, previous
 from poker_agent.notify import Telegram
+from poker_agent.slumbot_eval import SlumbotRun, active
 
 
 class CloudEval:
-    def __init__(self, store, run: str, data: Path, abs_name: str, betting: str, send, play):
+    def __init__(self, store, run: str, data: Path, abs_name: str, betting: str, send, play,
+                 play_slumbot=None, sleep=time.sleep):
         self.store, self.run, self.data, self.send, self.play = store, run, Path(data), send, play
+        self.play_slumbot, self.sleep = play_slumbot, sleep
         self.abs_dir, self.betting = self.data / "abstraction" / abs_name, betting
         self.small = f"blueprint:{self.data}/blueprints/small-v1@{self.data}/abstraction/small@small"
 
@@ -36,8 +41,9 @@ class CloudEval:
 
     def prune(self, keep: set[str]) -> None:
         """Snapshots are 5.6 GB each: keep only the ones the next evaluation needs."""
+        keep = keep | {"small-v1"} | set(active(self.store))  # don't re-download a Slumbot run's bot
         for d in (self.data / "blueprints").glob("*"):
-            if d.name not in keep | {"small-v1"}:
+            if d.name not in keep:
                 shutil.rmtree(d, ignore_errors=True)
 
     def start_attempt(self, name: str) -> bool:
@@ -75,21 +81,36 @@ class CloudEval:
         self.store.write(f"evals/{name}/results.txt", "\n".join(lines) + "\n")
         self.send(f"[eval] {name} finished\n" + "\n".join(lines))
 
+    def evals_waiting(self, skipped: set[str] = frozenset()) -> list[str]:
+        if final_due(self.store, self.run) and not self.store.exists(f"snapshots/{self.run}-final/checkpoint.bin"):
+            self.store.copy(f"runs/{self.run}/checkpoint.bin", f"snapshots/{self.run}-final/checkpoint.bin")
+        return [n for n in pending(self.store, self.run) if n not in skipped]
+
     def run_all(self) -> int:
-        """Evaluates until nothing is pending; returns how many finished."""
+        """Evaluates pending snapshots first, then plays Slumbot runs between them, until
+        nothing is left; returns how many snapshot evaluations finished."""
         done, skipped = 0, set()
         while True:
-            if final_due(self.store, self.run) and not self.store.exists(f"snapshots/{self.run}-final/checkpoint.bin"):
-                self.store.copy(f"runs/{self.run}/checkpoint.bin", f"snapshots/{self.run}-final/checkpoint.bin")
-            todo = [n for n in pending(self.store, self.run) if n not in skipped]
-            if not todo:
-                return done
-            name = todo[0]
-            if not self.start_attempt(name):
-                skipped.add(name)
+            todo = self.evals_waiting(skipped)
+            if todo:
+                if self.start_attempt(todo[0]):
+                    self.evaluate(todo[0])
+                    done += 1
+                else:
+                    skipped.add(todo[0])
                 continue
-            self.evaluate(name)
-            done += 1
+            runs = active(self.store) if self.play_slumbot else []
+            if not runs:
+                return done
+            name = runs[0]
+            self.fetch(name)
+            SlumbotRun(self.store, name, self.data / "slumbot" / f"{name}.jsonl",
+                       lambda log, hands: self.play_slumbot(self.bot_env(name), log, hands),
+                       self.send, self.sleep, lambda: bool(self.evals_waiting(skipped))).run()
+
+    def bot_env(self, name: str) -> dict[str, str]:
+        return {"PK_BLUEPRINT_DIR": str(self.data / "blueprints" / name),
+                "PK_ABSTRACTION_DIR": str(self.abs_dir), "PK_BETTING": self.betting}
 
 
 def play_match(a: str, m) -> str:
@@ -100,6 +121,12 @@ def play_match(a: str, m) -> str:
     return out[-1] if r.returncode == 0 and out else f"FAILED ({r.returncode}): {r.stderr[-300:]}"
 
 
+def play_slumbot(env: dict[str, str], log: Path, hands: int) -> int:
+    cmd = [sys.executable, "-m", "poker_agent.play", "--bot", "blueprint", "--hands", str(hands),
+           "--log", str(log)]
+    return subprocess.run(cmd, env={**os.environ, **env}).returncode
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--config", required=True)
@@ -108,7 +135,7 @@ def main() -> None:
     e = read_env(args.config)
     tg = Telegram.from_config(args.config)
     job = CloudEval(Store(e["PROJECT"], e["BUCKET"]), e["RUN"], args.data, e["ABS"], e["BETTING"],
-                    tg.send, play_match)
+                    tg.send, play_match, play_slumbot)
     try:
         n = job.run_all()
     except Exception as ex:  # noqa: BLE001 - report, then let the VM power off
