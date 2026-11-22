@@ -1,6 +1,6 @@
 import threading
 
-from poker_agent.auto_eval import next_snapshot_name
+from poker_agent.evals import next_snapshot_name
 from poker_agent.tg_commands import HELP, Commands, listen, skip_backlog
 
 

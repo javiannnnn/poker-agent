@@ -15,6 +15,7 @@ import time
 from dataclasses import dataclass
 
 from poker_agent.cloud_run import read_env
+from poker_agent.evals import Store, final_due, pending
 from poker_agent.notify import Telegram
 
 CAP_SLACK_HOURS = 0.25
@@ -36,6 +37,7 @@ class WatchConfig:
     run: str
     max_hours: float
     price: float
+    eval_instance: str = ""  # stopped eval VM to start when there is work; empty = off
 
     @property
     def prefix(self) -> str:
@@ -45,7 +47,8 @@ class WatchConfig:
 def load_config(path) -> WatchConfig:
     e = read_env(path)
     return WatchConfig(project=e["PROJECT"], zone=e["ZONE"], instance=e["INSTANCE"], bucket=e["BUCKET"],
-                       run=e["RUN"], max_hours=float(e["MAX_HOURS"]), price=float(e["PRICE"]))
+                       run=e["RUN"], max_hours=float(e["MAX_HOURS"]), price=float(e["PRICE"]),
+                       eval_instance=e.get("EVAL_INSTANCE", ""))
 
 
 def used_hours(gc, cfg: WatchConfig) -> float:
@@ -74,6 +77,23 @@ def poll_once(gc, cfg: WatchConfig) -> str:
     return "waiting"  # PROVISIONING, STAGING, STOPPING, SUSPENDING, ...
 
 
+def poll_eval(gc, store, cfg: WatchConfig) -> str:
+    """One of: off, vm-failed, idle, started, busy, capacity-retry. Starts the eval VM if there is work."""
+    if not cfg.eval_instance:
+        return "off"
+    if store.exists("evals/_vm/FAILED"):  # written by eval_startup.sh after 3 failed boots
+        return "vm-failed"
+    if not pending(store, cfg.run) and not final_due(store, cfg.run):
+        return "idle"
+    if gc.status(cfg.eval_instance, cfg.zone) in ("TERMINATED", "STOPPED"):
+        try:
+            gc.start(cfg.eval_instance, cfg.zone)
+        except CapacityError:
+            return "capacity-retry"
+        return "started"
+    return "busy"
+
+
 def progress_message(gc, cfg: WatchConfig, result: str) -> str:
     """Status line for Telegram: last checkpoint from train.log, budget used and spend."""
     h = used_hours(gc, cfg)
@@ -94,11 +114,15 @@ class ProgressPinger:
     def __init__(self, send, every_hours: float = PROGRESS_EVERY_HOURS, clock=time.monotonic):
         self.send, self.every, self.clock = send, every_hours * 3600, clock
         self.last: float | None = None
+        self.final_sent = False
 
     def maybe_send(self, result: str, message) -> None:
         now = self.clock()
-        if result in FINAL_RESULTS or self.last is None or now - self.last >= self.every:
-            self.last = now
+        final = result in FINAL_RESULTS
+        if final and self.final_sent:
+            return  # the watcher keeps polling after DONE while the final eval runs
+        if final or self.last is None or now - self.last >= self.every:
+            self.last, self.final_sent = now, final
             try:
                 self.send(message())
             except Exception as e:  # noqa: BLE001 - a notification must never stop the watcher
@@ -139,7 +163,9 @@ def main() -> None:
     args = p.parse_args()
     cfg = load_config(args.config)
     gc = Gcloud(cfg.project)
-    pinger = ProgressPinger(Telegram.from_config(args.config).send)
+    tg = Telegram.from_config(args.config)
+    pinger = ProgressPinger(tg.send)
+    store = Store(cfg.project, cfg.bucket)
     while True:
         try:
             result = poll_once(gc, cfg)
@@ -149,8 +175,16 @@ def main() -> None:
         print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {result:15} {h:7.2f}/{cfg.max_hours:g} h  "
               f"~{h * cfg.price:6.2f} spent", flush=True)
         pinger.maybe_send(result, lambda: progress_message(gc, cfg, result))
-        if result in ("done", "error"):
-            return
+        try:
+            ev = poll_eval(gc, store, cfg)
+        except (RuntimeError, subprocess.CalledProcessError) as e:
+            ev = f"gcloud-error: {e}"
+        if ev != "idle" and ev != "off":
+            print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} eval {ev}", flush=True)
+        if ev == "started":
+            tg.send(f"[eval] started {cfg.eval_instance} for a pending snapshot")
+        if result == "error" or (result == "done" and ev in ("idle", "off", "vm-failed")):
+            return  # after DONE, keep going until the final checkpoint has been evaluated
         time.sleep(args.every)
 
 

@@ -118,10 +118,20 @@ Third snapshot (iteration 361,037,458,426, at `gs://$BUCKET/snapshots/medium1000
   - `pk-watch` has no public IP, so it reaches `api.telegram.org` through Cloud NAT (`pk-nat` on router `pk-router`, us-central1).
   - `pk-train` keeps its external IP and doesn't use the NAT.
 - **`match.py --notify infra/config.env`** sends the result line when the match finishes.
-- **`python -m poker_agent.auto_eval --config infra/config.env`** runs in WSL on the laptop. It only pings while the laptop is awake.
-  - It polls `gs://$BUCKET/snapshots/` and plays every new snapshot, one match at a time, against `small-v1` (2 × 100,000 deals), the baselines, and the previously evaluated snapshot. It pings each result.
-  - Once the run is `DONE`, it copies the final checkpoint to `snapshots/$RUN-final` and evaluates that too.
-  - Its state is kept in `~/.cache/poker_agent/auto_eval_state.json`. On first start, snapshots that already exist are marked as evaluated.
+- **Evaluations run on `pk-eval`** (`infra/create_eval_vm.sh`). It's an e2-highmem-2 spot VM with no public IP that stays stopped until there's work.
+  - **What it evaluates:** on boot, `poker_agent.cloud_eval` evaluates every snapshot in `gs://$BUCKET/snapshots/` that has no `evals/<name>/results.txt` yet. Each snapshot plays `small-v1` (2 × 100,000 deals), the baselines, and the previous snapshot (2 × 100,000). Every result is pinged, then the VM powers off.
+  - **Final checkpoint:** once the run is `DONE`, it copies the final checkpoint to `snapshots/$RUN-final`. That one also plays snapshot 1.
+  - **Who starts it:** `pk-watch` (`EVAL_INSTANCE=pk-eval`), whenever something is pending. After `DONE`, the watcher keeps running until the final evaluation exists, so evaluations don't depend on the laptop.
+  - **Failure limits:**
+    - A snapshot that fails 3 boots gets `evals/<name>/FAILED`.
+    - 3 failed boots in a row write `evals/_vm/FAILED`, which stops `pk-watch` from starting the VM.
+    - Delete either marker to retry.
+  - **Build:** `_pk` is built without `PK_NATIVE`, because an e2 VM can come back on another CPU platform after a stop.
+  - **Assets:** it reads the `$ABS` and `small` abstractions, plus `gs://$BUCKET/blueprints/small-v1/checkpoint.bin`.
+- **The `pk-auto-eval` user service in WSL is now only the Telegram listener.**
+  - It runs `python -m poker_agent.auto_eval --config infra/config.env`.
+  - The Windows task "WSL keep-alive (poker_agent)" runs `wsl.exe -e sleep infinity` at logon, so WSL doesn't shut down while idle.
+  - `systemctl --user` doesn't work from a non-interactive `wsl -e` shell, because WSLg mounts over `/run/user/1000`. Use a WSL terminal.
 
 Redeploying the watcher onto new source, right after a checkpoint (there is no restart protection while it reboots):
 
@@ -134,14 +144,14 @@ gcloud compute instances reset pk-watch --zone=$ZONE
 
 ### Bot commands
 
-`auto_eval` is the bot's only `getUpdates` listener: Telegram allows one per bot. It answers only `TELEGRAM_CHAT_ID`.
+The laptop listener (`auto_eval`) is the bot's only `getUpdates` listener: Telegram allows one per bot. It answers only `TELEGRAM_CHAT_ID`.
 While `auto_eval` is down, commands get no reply; the 6-hourly pushes from `pk-watch` continue.
 
 | Command | Effect |
 |---|---|
-| `/status` | Watcher-style progress (hours, spend, last checkpoint), plus the evaluation state |
-| `/eval` | Server-side copy of the live checkpoint to `snapshots/$RUN-<n+1>`, which is then evaluated next |
-| `/eval <name>` | Queues a re-run of an existing snapshot. Matches never run concurrently |
+| `/status` | Watcher-style progress, the `pk-eval` state, pending snapshots and the latest results |
+| `/eval` | Server-side copy of the live checkpoint to `snapshots/$RUN-<n+1>`, then starts `pk-eval` |
+| `/eval <name>` | Deletes `evals/<name>/` and starts `pk-eval` to re-run that snapshot |
 | `/help` | Lists the commands |
 
 On start, the listener skips pending messages, so a restart doesn't replay an old `/eval`.

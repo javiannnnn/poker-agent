@@ -1,6 +1,6 @@
 import json
 
-from poker_agent.cloud_watch import (CapacityError, ProgressPinger, WatchConfig, load_config, poll_once,
+from poker_agent.cloud_watch import (CapacityError, ProgressPinger, WatchConfig, load_config, poll_eval, poll_once,
                                      progress_message)
 
 CFG = WatchConfig(project="p", zone="us-central1-a", instance="pk-train", bucket="b", run="r",
@@ -126,3 +126,55 @@ def test_pinger_swallows_send_errors():
     def boom(_):
         raise OSError("network down")
     ProgressPinger(boom, clock=Clock()).maybe_send("running", lambda: "x")
+
+
+def test_pinger_sends_final_result_once():
+    sent, clock = [], Clock()
+    pinger = ProgressPinger(sent.append, every_hours=6, clock=clock)
+    for result in ("running", "done", "done", "done"):
+        pinger.maybe_send(result, lambda r=result: r)
+    assert sent == ["running", "done"]
+
+
+class EvalStore:
+    def __init__(self, files):
+        self.files = set(files)
+
+    def ls(self, prefix):
+        return sorted({p[len(prefix):].split("/")[0] for p in self.files if p.startswith(prefix)})
+
+    def objects(self, prefix):
+        return [p for p in self.files if p.startswith(prefix)]
+
+    def exists(self, path):
+        return path in self.files
+
+
+ECFG = WatchConfig(project="p", zone="z", instance="pk-train", bucket="b", run="r", max_hours=10, price=1,
+                   eval_instance="pk-eval")
+
+
+def test_poll_eval_starts_stopped_vm_when_snapshot_pending():
+    gc = FakeGcloud(status="TERMINATED")
+    assert poll_eval(gc, EvalStore({"snapshots/r-2/checkpoint.bin"}), ECFG) == "started"
+    assert ("start", "pk-eval") in gc.calls
+
+
+def test_poll_eval_busy_idle_and_off():
+    st = EvalStore({"snapshots/r-2/checkpoint.bin"})
+    assert poll_eval(FakeGcloud(status="RUNNING"), st, ECFG) == "busy"
+    done = EvalStore({"snapshots/r-2/checkpoint.bin", "evals/r-2/results.txt"})
+    gc = FakeGcloud(status="TERMINATED")
+    assert poll_eval(gc, done, ECFG) == "idle" and ("start", "pk-eval") not in gc.calls
+    assert poll_eval(gc, st, CFG) == "off"
+
+
+def test_poll_eval_starts_for_final_after_done():
+    st = EvalStore({"runs/r/DONE", "evals/r-2/results.txt", "snapshots/r-2/checkpoint.bin"})
+    assert poll_eval(FakeGcloud(status="TERMINATED"), st, ECFG) == "started"
+
+
+def test_poll_eval_respects_vm_failed_marker():
+    gc = FakeGcloud(status="TERMINATED")
+    st = EvalStore({"snapshots/r-2/checkpoint.bin", "evals/_vm/FAILED"})
+    assert poll_eval(gc, st, ECFG) == "vm-failed" and ("start", "pk-eval") not in gc.calls
