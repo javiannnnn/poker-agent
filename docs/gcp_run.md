@@ -163,3 +163,37 @@ While `auto_eval` is down, commands get no reply; the 6-hourly pushes from `pk-w
 | `/help` | Lists the commands |
 
 On start, the listener skips pending messages, so a restart doesn't replay an old `/eval`.
+
+## Local best response (LBR)
+
+`python -m poker_agent.lbr` lower-bounds a bot's exploitability. It implements Algorithm 1 of Lisý & Bowling 2017, "Equilibrium Approximation Quality of Current No-Limit Poker Bots" (arXiv 1612.07547).
+
+How it works:
+
+- LBR tracks the bot's exact range over all 1,326 hole-card combos, using the bot's own action probabilities (`BlueprintPolicy.range_probs`).
+- At each decision it takes the action with the best expected value. It assumes the hand is then checked down unless the bot folds right away. Showdown equity is computed exactly by `equity_vs_range`.
+- Because LBR is a legal strategy, its win rate is a lower bound on what a best response would win.
+
+Usage notes:
+
+- The default variant is the paper's `fcpa`, rounds 3-4: fold, call, pot and all-in, with best responses on the turn and river only.
+  - `--rounds 2-4` also best-responds on the flop. It is about 15× slower.
+  - Preflop best response is not supported.
+- Every deal is played twice, with seats swapped.
+
+Validation:
+
+- Against always-call, LBR wins +49.6 BB/hand (the paper reports 49.0 ± 0.4).
+- Against small-v1 it wins +171 ± 71 bb/100 over 4,000 hands. Rounds 2-4 gives +219 ± 75.
+- The paper reports Slumbot 2016 at 4020 ± 115 mbb/g (= 402 bb/100) under the same variant.
+
+Speed: about 150 hands/s on the laptop for rounds 3-4.
+
+Cloud runs: `infra/lbr_startup.sh` runs on a one-off spot VM, `pk-lbr`. The startup script reads two metadata keys:
+
+- `pk-src-sha`
+- `pk-lbr-targets`, in the form `"name:deals ..."`
+
+Results go to `gs://$BUCKET/lbr/<name>/result.txt` and `log.txt`. Delete the VM when it is done:
+
+    gcloud compute instances delete pk-lbr --zone=us-central1-a --project=rl-poker-project
