@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <fstream>
+#include <map>
 #include <numeric>
 #include <sstream>
 
@@ -161,4 +162,45 @@ TEST(Policy, ReleasesRegretsAfterLoading) {
   BettingTree tree = BettingTree::build(BettingAbstraction::preset("tiny"));
   MccfrTrainer full(tree, dealer, MccfrConfig{});
   EXPECT_EQ(policy().strategy_bytes(), full.memory_bytes() - full.num_infoset_actions() * sizeof(float));
+}
+
+TEST(Policy, RangeProbsMatchActionProbsForEveryCombo) {
+  std::mt19937_64 rng(21);
+  int compared = 0;
+  for (int t = 0; t < 60; ++t) {
+    Card c[9];
+    HunlDealer::deal_cards(rng, c);
+    HandState real;
+    while (!real.is_terminal()) {
+      const Card* board = kBoardLen[real.street()] ? c + 4 : nullptr;
+      CardMask used = 0;
+      for (int i = 0; i < kBoardLen[real.street()]; ++i) used |= card_bit(c[4 + i]);
+      // Every action any combo might take here, with its per-combo probability.
+      std::map<std::string, std::vector<float>> by_action;
+      for (int k = 0; k < kNumCombos; k += 7) {
+        const Combo& h = combos()[k];
+        if (used & (card_bit(h.c[0]) | card_bit(h.c[1]))) continue;
+        for (const auto& [a, p] : policy().action_probs(real, h.c, board)) {
+          auto& v = by_action[a.str()];
+          if (v.empty()) v = policy().range_probs(real, board, a);
+          ASSERT_NEAR(v[k], p, 1e-6) << real.action_string() << " " << a.str();
+          ++compared;
+        }
+      }
+      for (int k = 0; k < kNumCombos; ++k) {  // blocked combos are zero; the rest sum to 1
+        const Combo& h = combos()[k];
+        double sum = 0;
+        for (auto& [_, v] : by_action) sum += v[k];
+        if (used & (card_bit(h.c[0]) | card_bit(h.c[1]))) {
+          ASSERT_EQ(sum, 0.0);
+        } else if (k % 7 == 0) {
+          ASSERT_NEAR(sum, 1.0, 1e-5);
+        }
+      }
+      real.apply(std::uniform_int_distribution<int>(0, 1)(rng)
+                     ? policy().act(real, c + 2 * static_cast<int>(real.to_act()), board, rng)
+                     : random_real_action(real, rng));
+    }
+  }
+  EXPECT_GT(compared, 10000);
 }

@@ -66,6 +66,24 @@ PYBIND11_MODULE(_pk, m) {
         },
         py::arg("hole"), py::arg("board"), py::arg("iters"), py::arg("seed"));
 
+  m.def("equity_vs_range",
+        [](const std::vector<int>& hole, const std::vector<int>& board, const std::vector<double>& weights) {
+          auto h = to_cards(hole);
+          require_size(h, 2, "hole");
+          try {
+            return equity_vs_range(h.data(), to_cards(board), weights);
+          } catch (const std::invalid_argument& e) {
+            throw py::value_error(e.what());
+          }
+        },
+        py::arg("hole"), py::arg("board"), py::arg("weights"),
+        py::call_guard<py::gil_scoped_release>());
+  m.def("combos", [] {
+    std::vector<std::pair<int, int>> out;
+    for (const Combo& c : combos()) out.emplace_back(c.c[0], c.c[1]);
+    return out;
+  });
+
   py::class_<HandState>(m, "HandState")
       .def(py::init<>())
       .def("apply",
@@ -116,6 +134,11 @@ PYBIND11_MODULE(_pk, m) {
            py::arg("hero"), py::arg("hero_hole"), py::arg("villain_hole") = py::none(),
            py::arg("board") = py::none());
 
+  m.def("bet_to_for_fraction", [](const HandState& st, double f) {
+    if (st.is_terminal() || !st.legal().bet) throw py::value_error("no bet is legal here");
+    return bet_to_for_fraction(st, f);
+  });
+
   m.def("parse_action_string", [](const std::string& s) {
     std::string err;
     auto st = parse_action_string(s, {}, &err);
@@ -153,5 +176,15 @@ PYBIND11_MODULE(_pk, m) {
                d[py::str(a.str())] = prob;
              return d;
            },
-           py::arg("state"), py::arg("hole"), py::arg("board"));
+           py::arg("state"), py::arg("hole"), py::arg("board"))
+      .def("range_probs",
+           [](const BlueprintPolicy& p, const HandState& st, const std::vector<int>& board,
+              const std::string& token) {
+             auto b = to_cards(board);
+             auto a = Action::parse(token);
+             if (!a) throw py::value_error("bad action token: " + token);
+             py::gil_scoped_release release;
+             return p.range_probs(st, b.empty() ? nullptr : b.data(), *a);
+           },
+           py::arg("state"), py::arg("board"), py::arg("token"));
 }

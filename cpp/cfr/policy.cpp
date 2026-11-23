@@ -114,6 +114,25 @@ struct BlueprintPolicy::Impl {
     return bets.back().second;
   }
 
+  // Real-game action each tree child of node n (tree state ts) is played as in `real`.
+  // Depends only on the betting state, not the cards.
+  std::vector<Action> real_actions(uint32_t n, const HandState& ts, const HandState& real) const {
+    const Node& node = tree.node(n);
+    const LegalActions la = real.legal();
+    std::vector<Action> out;
+    for (int i = 0; i < node.num_actions; ++i) {
+      const Action& t = tree.action(n, i);
+      Action r = passive(real);
+      if (t.kind == Action::Fold && la.fold) r = {Action::Fold};
+      else if (t.kind == Action::Bet && la.bet)
+        r = t.to == ts.legal().max_to ? Action{Action::Bet, la.max_to}
+                                      : Action{Action::Bet, bet_to_for_fraction(real, fraction_of(ts, t.to))};
+      if (!HandState(real).apply(r)) r = passive(real);
+      out.push_back(r);
+    }
+    return out;
+  }
+
   // Replays the real history; returns (node, tree state at node).
   std::pair<uint32_t, HandState> locate(const HandState& real) const {
     uint32_t n = tree.root();
@@ -158,18 +177,11 @@ std::vector<std::pair<Action, float>> BlueprintPolicy::action_probs(const HandSt
   if (node.player == -1 || node.street != real.street()) return fallback;
 
   const auto strat = impl_->trainer.average_strategy(n, impl_->ca.bucket(node.street, hole, board));
-  const LegalActions la = real.legal();
+  const std::vector<Action> mapped = impl_->real_actions(n, ts, real);
   std::map<std::string, std::pair<Action, float>> merged;
   for (int i = 0; i < node.num_actions; ++i) {
-    const Action& t = impl_->tree.action(n, i);
-    Action r = passive(real);
-    if (t.kind == Action::Fold && la.fold) r = {Action::Fold};
-    else if (t.kind == Action::Bet && la.bet)
-      r = t.to == ts.legal().max_to ? Action{Action::Bet, la.max_to}
-                                    : Action{Action::Bet, bet_to_for_fraction(real, fraction_of(ts, t.to))};
-    if (!HandState(real).apply(r)) r = passive(real);
-    auto& slot = merged[r.str()];
-    slot.first = r;
+    auto& slot = merged[mapped[i].str()];
+    slot.first = mapped[i];
     slot.second += strat[i];
   }
   std::vector<std::pair<Action, float>> out;
@@ -177,6 +189,39 @@ std::vector<std::pair<Action, float>> BlueprintPolicy::action_probs(const HandSt
   for (auto& [_, v] : merged) out.push_back(v), total += v.second;
   if (total <= 0) return fallback;
   for (auto& [_, p] : out) p /= total;
+  return out;
+}
+
+std::vector<float> BlueprintPolicy::range_probs(const HandState& real, const Card* board,
+                                                const Action& a) const {
+  if (real.is_terminal()) throw std::invalid_argument("hand is over");
+  static constexpr int kBoardLen[4] = {0, 3, 4, 5};
+  const int nb = kBoardLen[real.street()];
+  CardMask used = 0;
+  for (int i = 0; i < nb; ++i) used |= card_bit(board[i]);
+  const auto [n, ts] = impl_->locate(real);
+  const Node& node = impl_->tree.node(n);
+  const std::string want = a.str();
+  std::vector<float> out(kNumCombos, 0.0f);
+  const bool fallback = node.player == -1 || node.street != real.street();
+  const std::vector<Action> mapped = fallback ? std::vector<Action>{} : impl_->real_actions(n, ts, real);
+  std::vector<int> hits;  // tree children that become `a` in the real game
+  for (int i = 0; i < static_cast<int>(mapped.size()); ++i)
+    if (mapped[i].str() == want) hits.push_back(i);
+  const bool passive_wanted = passive(real).str() == want;
+  for (int k = 0; k < kNumCombos; ++k) {
+    const Combo& c = combos()[k];
+    if (used & (card_bit(c.c[0]) | card_bit(c.c[1]))) continue;
+    if (fallback) {
+      out[k] = passive_wanted ? 1.0f : 0.0f;
+      continue;
+    }
+    const auto strat = impl_->trainer.average_strategy(n, impl_->ca.bucket(node.street, c.c, board));
+    float total = 0, hit = 0;
+    for (int i = 0; i < node.num_actions; ++i) total += strat[i];
+    for (int i : hits) hit += strat[i];
+    out[k] = total > 0 ? hit / total : (passive_wanted ? 1.0f : 0.0f);
+  }
   return out;
 }
 
