@@ -23,7 +23,11 @@ using Clock = std::chrono::steady_clock;
 
 namespace {
 volatile std::sig_atomic_t g_stop = 0;
-extern "C" void on_stop_signal(int) { g_stop = 1; }
+pk::MccfrTrainer* g_trainer = nullptr;
+extern "C" void on_stop_signal(int) {
+  g_stop = 1;
+  if (g_trainer) g_trainer->request_stop();
+}
 
 int usage() {
   std::cerr << "usage: pk_train --name NAME --abstraction DIR --betting PRESET "
@@ -115,6 +119,7 @@ int main(int argc, char** argv) {
       last_ckpt = Clock::now();
     };
 
+    g_trainer = &trainer;
     std::signal(SIGTERM, on_stop_signal);  // spot preemption notice
     std::signal(SIGINT, on_stop_signal);
     while (trainer.iteration() < target_iters && seconds_since(start) < target_seconds && !g_stop) {
@@ -125,6 +130,7 @@ int main(int argc, char** argv) {
       chunk = std::max<uint64_t>(1000, static_cast<uint64_t>(chunk * std::clamp(5.0 / std::max(dt, 1e-3), 0.5, 2.0)));
       if (seconds_since(last_ckpt) >= ckpt_minutes * 60) checkpoint("checkpoint");
     }
+    g_trainer = nullptr;
     checkpoint(g_stop ? "signal" : "final");
   } catch (const std::exception& e) {
     std::cerr << "error: " << e.what() << "\n";

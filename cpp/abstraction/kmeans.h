@@ -23,4 +23,8 @@ KMeansResult kmeans_fit(const std::vector<float>& data, int dim, int k, Distance
 // Lowest-index nearest centroid.
 uint16_t nearest(const KMeansResult& r, const float* point, Distance d);
 
+// Fast batch/streaming nearest-centroid helper for EMD using precomputed centroid CDFs.
+std::vector<float> precompute_centroid_cdfs(const KMeansResult& r);
+uint16_t nearest_emd_cdf(const std::vector<float>& centroid_cdfs, int k, int dim, const float* point);
+
 }  // namespace pk

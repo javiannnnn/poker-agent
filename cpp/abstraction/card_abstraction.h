@@ -51,12 +51,18 @@ class CardAbstraction {
   int num_buckets(int street) const { return k_[street]; }
   // Street 0 returns the lossless preflop class (0..168).
   uint16_t bucket(int street, const Card hole[2], const Card* board) const;
+  // Fast unchecked path for valid dealt cards (O(1) L1 LUT for preflop).
+  uint16_t bucket_unchecked(int street, const Card hole[2], const Card* board) const {
+    if (street == 0) return preflop_lut_[hole[0] * 52 + hole[1]];
+    return buckets_[street][ix_.index_unchecked(street, hole, board)];
+  }
 
  private:
   CardAbstraction() = default;
   HandIndexer ix_;
   std::array<int, 4> k_{};
   std::array<std::vector<uint16_t>, 4> buckets_;  // [0] unused
+  std::array<uint8_t, 52 * 52> preflop_lut_{};
 };
 
 }  // namespace pk

@@ -8,14 +8,15 @@
 
 namespace pk {
 
-// Binary checkpoint: magic PKCFR001, tree fingerprint, abstraction meta text,
-// iteration, discounts, per-thread RNG states, regrets, strategy sums.
-// Written to <file>.tmp then renamed.
+// Binary checkpoint: magic PKCFR003, tree fingerprint, abstraction meta text,
+// iteration, discounts, per-thread RNG states, split regrets (int64 hi / int32 lo),
+// and uint64 strategy sums (bucket-major). Written to <file>.tmp then renamed.
 void save_checkpoint(const std::filesystem::path& file, const MccfrTrainer& trainer,
                      const BettingTree& tree, const std::string& abstraction_meta);
 
 // Throws std::runtime_error on bad magic, different tree/abstraction, size mismatch or
-// truncation; on any failure the trainer is left unchanged. Reads v1 and v2 files.
+// truncation; on any failure the trainer is left unchanged. Reads v1, v2 and v3 files
+// (v1/v2 node-major float/double tables are transposed automatically on load).
 void load_checkpoint(const std::filesystem::path& file, MccfrTrainer& trainer,
                      const BettingTree& tree, const std::string& abstraction_meta);
 
