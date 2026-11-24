@@ -13,7 +13,7 @@ import time
 COMMANDS = {
     "status": "training progress and evaluation state",
     "eval": "snapshot the live checkpoint and evaluate it; /eval <name> re-runs a snapshot",
-    "slumbot": "play the latest snapshot vs Slumbot (/slumbot [name] [hands], default 20000)",
+    "slumbot": "play a snapshot vs Slumbot (/slumbot [name[-search]] [hands], default 20000; -search adds river re-solving)",
     "help": "list commands",
 }
 HELP = "\n".join(f"/{c} - {d}" for c, d in COMMANDS.items())
@@ -48,7 +48,7 @@ class Commands:
         for a in args:
             if a.isdigit():
                 hands = int(a)
-            elif NAME_RE.match(a) and a in self.snapshots():
+            elif NAME_RE.match(a) and a.removesuffix("-search") in self.snapshots():
                 name = a
             else:
                 return f"unknown snapshot or bad argument: {a!r}"

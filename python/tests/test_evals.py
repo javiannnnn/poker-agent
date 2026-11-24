@@ -160,3 +160,22 @@ def test_run_all_plays_slumbot_after_evals_and_keeps_its_bot(tmp_path):
     assert job.run_all() == 1
     assert len(played) == 7 and slumbot == [(str(tmp_path / "blueprints" / "r"), 100)]
     assert "slumbot/r/DONE" in st.files
+
+
+def test_search_run_plays_its_snapshot_with_the_search_bot(tmp_path):
+    st = FakeStore({**snaps("r"), "evals/r/results.txt": "x", "slumbot/r-search/target": "100"})
+    seen = []
+
+    def play_slumbot(env, log, hands):
+        seen.append((env["PK_BLUEPRINT_DIR"], env["PK_SLUMBOT_BOT"]))
+        with open(log, "a") as f:
+            f.write('{"winnings": 100, "error": null}\n' * hands)
+        return 0
+
+    job = CloudEval(st, RUN, tmp_path, "medium1000", "medium", lambda m: None, lambda a, m: "x",
+                    play_slumbot, sleep=lambda s: None)
+    job.run_all()
+    assert seen == [(str(tmp_path / "blueprints" / "r"), "search")]
+    assert "slumbot/r-search/DONE" in st.files
+    job.prune(set())
+    assert not (tmp_path / "blueprints" / "r-search").exists()

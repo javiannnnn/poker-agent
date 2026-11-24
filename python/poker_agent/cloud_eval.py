@@ -22,6 +22,13 @@ from poker_agent.notify import Telegram
 from poker_agent.slumbot_eval import SlumbotRun, active
 
 
+SEARCH_SUFFIX = "-search"  # a Slumbot run named <snapshot>-search plays that snapshot with river search
+
+
+def snapshot_of(run_name: str) -> str:
+    return run_name.removesuffix(SEARCH_SUFFIX)
+
+
 class CloudEval:
     def __init__(self, store, run: str, data: Path, abs_name: str, betting: str, send, play,
                  play_slumbot=None, sleep=time.sleep):
@@ -34,6 +41,7 @@ class CloudEval:
         return f"blueprint:{self.data}/blueprints/{name}@{self.abs_dir}@{self.betting}"
 
     def fetch(self, name: str) -> None:
+        name = snapshot_of(name)
         dest = self.data / "blueprints" / name / "checkpoint.bin"
         if not dest.exists():
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -41,7 +49,7 @@ class CloudEval:
 
     def prune(self, keep: set[str]) -> None:
         """Snapshots are 5.6 GB each: keep only the ones the next evaluation needs."""
-        keep = keep | {"small-v1"} | set(active(self.store))  # don't re-download a Slumbot run's bot
+        keep = keep | {"small-v1"} | {snapshot_of(n) for n in active(self.store)}  # don't re-download a Slumbot run's bot
         for d in (self.data / "blueprints").glob("*"):
             if d.name not in keep:
                 shutil.rmtree(d, ignore_errors=True)
@@ -109,8 +117,9 @@ class CloudEval:
                        self.send, self.sleep, lambda: bool(self.evals_waiting(skipped))).run()
 
     def bot_env(self, name: str) -> dict[str, str]:
-        return {"PK_BLUEPRINT_DIR": str(self.data / "blueprints" / name),
-                "PK_ABSTRACTION_DIR": str(self.abs_dir), "PK_BETTING": self.betting}
+        return {"PK_BLUEPRINT_DIR": str(self.data / "blueprints" / snapshot_of(name)),
+                "PK_ABSTRACTION_DIR": str(self.abs_dir), "PK_BETTING": self.betting,
+                "PK_SLUMBOT_BOT": "search" if name.endswith(SEARCH_SUFFIX) else "blueprint"}
 
 
 def play_match(a: str, m) -> str:
@@ -122,8 +131,8 @@ def play_match(a: str, m) -> str:
 
 
 def play_slumbot(env: dict[str, str], log: Path, hands: int) -> int:
-    cmd = [sys.executable, "-m", "poker_agent.play", "--bot", "blueprint", "--hands", str(hands),
-           "--log", str(log)]
+    cmd = [sys.executable, "-m", "poker_agent.play", "--bot", env.get("PK_SLUMBOT_BOT", "blueprint"),
+           "--hands", str(hands), "--log", str(log)]
     return subprocess.run(cmd, env={**os.environ, **env}).returncode
 
 
