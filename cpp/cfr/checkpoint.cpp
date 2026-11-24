@@ -134,18 +134,14 @@ void load_checkpoint(const fs::path& file, MccfrTrainer& trainer, const BettingT
     const uint64_t expected = header + 8 + hi_n * 8 + 8 + lo_n * 4 + 8 + n * 8;
     if (fs::file_size(file) != expected) throw std::runtime_error(r.path + ": truncated or size mismatch");
     if (r.u64() != hi_n) throw std::runtime_error(r.path + ": hi_regrets size mismatch");
-    std::vector<int64_t> hi_buf(hi_n);
-    r.raw(hi_buf.data(), hi_n);
+    trainer.hi_regrets().resize(hi_n);
+    r.raw(trainer.hi_regrets().data(), hi_n);
     if (r.u64() != lo_n) throw std::runtime_error(r.path + ": lo_regrets size mismatch");
-    std::vector<int32_t> lo_buf(lo_n);
-    r.raw(lo_buf.data(), lo_n);
+    trainer.lo_regrets().resize(lo_n);
+    r.raw(trainer.lo_regrets().data(), lo_n);
     if (r.u64() != n) throw std::runtime_error(r.path + ": strategy_sums size mismatch");
-    std::vector<uint64_t> sum_buf(n);
-    r.raw(sum_buf.data(), n);
-
-    trainer.hi_regrets() = std::move(hi_buf);
-    trainer.lo_regrets() = std::move(lo_buf);
-    trainer.strategy_sums() = std::move(sum_buf);
+    trainer.strategy_sums().resize(n);
+    r.raw(trainer.strategy_sums().data(), n);
     trainer.restore(iteration, discounts, rngs);
     return;
   }
