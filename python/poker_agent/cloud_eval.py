@@ -45,7 +45,9 @@ class CloudEval:
         dest = self.data / "blueprints" / name / "checkpoint.bin"
         if not dest.exists():
             dest.parent.mkdir(parents=True, exist_ok=True)
-            self.store.download(f"snapshots/{name}/checkpoint.bin", str(dest))
+            tmp = dest.with_suffix(".tmp")
+            self.store.download(f"snapshots/{name}/checkpoint.bin", str(tmp))
+            os.replace(tmp, dest)
 
     def prune(self, keep: set[str]) -> None:
         """Snapshots are 5.6 GB each: keep only the ones the next evaluation needs."""
