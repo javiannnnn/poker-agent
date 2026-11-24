@@ -44,7 +44,8 @@ TEST(MccfrKuhn, SingleThreadIsDeterministic) {
   a.run(20000);
   b.run(20000);
   EXPECT_EQ(a.strategy_sums(), b.strategy_sums());
-  EXPECT_EQ(a.regrets(), b.regrets());
+  EXPECT_EQ(a.hi_regrets(), b.hi_regrets());
+  EXPECT_EQ(a.lo_regrets(), b.lo_regrets());
 }
 
 TEST(MccfrKuhn, RegretMatchingUniformWhenNoPositiveRegret) {
@@ -52,29 +53,31 @@ TEST(MccfrKuhn, RegretMatchingUniformWhenNoPositiveRegret) {
   kuhn::Dealer d;
   MccfrTrainer tr(t, d, kuhn_config(1));
   const size_t i = tr.infoset_index(0, 1);
-  tr.regrets()[i] = -1.0f;
-  tr.regrets()[i + 1] = -2.0f;
+  tr.set_regret_chips(i, -1.0);
+  tr.set_regret_chips(i + 1, -2.0);
   EXPECT_EQ(tr.current_strategy(0, 1), (std::vector<float>{0.5f, 0.5f}));
 }
 
-TEST(MccfrKuhn, RegretMatchingTreatsNonFiniteAsZero) {
+TEST(MccfrKuhn, RegretMatchingTreatsNonPositiveAsZero) {
   BettingTree t = kuhn::build_tree();
   kuhn::Dealer d;
   MccfrTrainer tr(t, d, kuhn_config(1));
   const size_t i = tr.infoset_index(0, 2);
-  tr.regrets()[i] = std::numeric_limits<float>::quiet_NaN();
-  tr.regrets()[i + 1] = 3.0f;
+  tr.set_regret_chips(i, -5.0);
+  tr.set_regret_chips(i + 1, 3.0);
   EXPECT_EQ(tr.current_strategy(0, 2), (std::vector<float>{0.0f, 1.0f}));
-  EXPECT_EQ(tr.count_nonfinite(), 1u);
+  EXPECT_EQ(tr.count_nonfinite(), 0u);
 }
 
 TEST(MccfrKuhn, LayoutAndMemory) {
   BettingTree t = kuhn::build_tree();
   kuhn::Dealer d;
   MccfrTrainer tr(t, d, kuhn_config(1));
-  // 4 decision nodes x 3 buckets x 2 actions.
+  // 4 decision nodes x 3 buckets x 2 actions (all street 0 -> int64 regrets + uint64 sums).
   EXPECT_EQ(tr.num_infoset_actions(), 24u);
-  EXPECT_EQ(tr.memory_bytes(), 24u * (sizeof(float) + sizeof(double)));  // 12 bytes per infoset-action
+  EXPECT_EQ(tr.hi_count(), 24u);
+  EXPECT_EQ(tr.lo_count(), 0u);
+  EXPECT_EQ(tr.memory_bytes(), 24u * (sizeof(int64_t) + sizeof(uint64_t)));
 }
 
 TEST(MccfrKuhn, DiscountingCountsAndStops) {
@@ -107,7 +110,7 @@ TEST(MccfrKuhn, StrategySumsKeepPrecisionAtLargeMagnitude) {
   MccfrConfig c = kuhn_config(1);
   c.discount_every = 0;
   MccfrTrainer tr(t, d, c);
-  for (auto& x : tr.strategy_sums()) x = 1e9;
+  for (size_t i = 0; i < tr.num_infoset_actions(); ++i) tr.set_strategy_sum(i, 1e9);
   const auto before = tr.average_strategy(0, 0);
   tr.run(200000);
   const auto after = tr.average_strategy(0, 0);
@@ -122,7 +125,7 @@ TEST(MccfrKuhn, ReleaseRegretsKeepsAverageStrategy) {
   const auto avg = tr.average_strategy(4, 2);
   const size_t full = tr.memory_bytes();
   tr.release_regrets();
-  EXPECT_EQ(tr.memory_bytes(), full - tr.num_infoset_actions() * sizeof(float));
+  EXPECT_EQ(tr.memory_bytes(), full - tr.hi_count() * sizeof(int64_t) - tr.lo_count() * sizeof(int32_t));
   EXPECT_EQ(tr.average_strategy(4, 2), avg);
 }
 
@@ -132,7 +135,7 @@ MccfrConfig prune_config(double prob) {
   MccfrConfig c = kuhn_config(1);
   c.discount_every = 0;
   c.prune_after = 0;
-  c.prune_threshold = -1e5f;  // regrets below are ~-1e6: float steps there (0.06) still register +-1 updates
+  c.prune_threshold = -1e5f;
   c.prune_prob = prob;
   return c;
 }
@@ -143,10 +146,10 @@ TEST(MccfrKuhn, PrunedActionIsNotTraversedOrUpdated) {
   kuhn::Dealer d;
   MccfrTrainer tr(t, d, prune_config(1.0));
   const size_t i = tr.infoset_index(0, 0);
-  tr.regrets()[i] = 10.0f;
-  tr.regrets()[i + 1] = -1e6f;
+  tr.set_regret_chips(i, 10.0);
+  tr.set_regret_chips(i + 1, -1e6);
   tr.run(2000);
-  EXPECT_EQ(tr.regrets()[i + 1], -1e6f);
+  EXPECT_EQ(tr.get_regret_chips(i + 1), -1e6);
 }
 
 TEST(MccfrKuhn, NoPruningWhenProbabilityZero) {
@@ -154,10 +157,10 @@ TEST(MccfrKuhn, NoPruningWhenProbabilityZero) {
   kuhn::Dealer d;
   MccfrTrainer tr(t, d, prune_config(0.0));
   const size_t i = tr.infoset_index(0, 0);
-  tr.regrets()[i] = 10.0f;
-  tr.regrets()[i + 1] = -1e6f;
+  tr.set_regret_chips(i, 10.0);
+  tr.set_regret_chips(i + 1, -1e6);
   tr.run(2000);
-  EXPECT_NE(tr.regrets()[i + 1], -1e6f);
+  EXPECT_NE(tr.get_regret_chips(i + 1), -1e6);
 }
 
 TEST(MccfrKuhn, NeverPrunesAnActionWithPositiveProbability) {
@@ -166,11 +169,11 @@ TEST(MccfrKuhn, NeverPrunesAnActionWithPositiveProbability) {
   kuhn::Dealer d;
   MccfrTrainer tr(t, d, prune_config(1.0));
   const size_t i = tr.infoset_index(0, 0);
-  tr.regrets()[i] = -2e6f;
-  tr.regrets()[i + 1] = -1e6f;
+  tr.set_regret_chips(i, -2e6);
+  tr.set_regret_chips(i + 1, -1e6);
   tr.run(200);
-  EXPECT_NE(tr.regrets()[i], -2e6f);
-  EXPECT_NE(tr.regrets()[i + 1], -1e6f);
+  EXPECT_NE(tr.get_regret_chips(i), -2e6);
+  EXPECT_NE(tr.get_regret_chips(i + 1), -1e6);
 }
 
 TEST(MccfrKuhn, ConvergesWithPruning) {
@@ -211,7 +214,7 @@ TEST(MccfrKuhn, SampledStrategyUpdatesAreUnbiased) {
     MccfrTrainer tr(t, d, c);
     tr.run(100000);
     double s = 0;
-    for (double x : tr.strategy_sums()) s += x;
+    for (size_t i = 0; i < tr.num_infoset_actions(); ++i) s += tr.get_strategy_sum(i);
     return s;
   };
   const double full = total(1), sampled = total(8);

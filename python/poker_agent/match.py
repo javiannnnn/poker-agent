@@ -3,7 +3,8 @@
 Each deal is played twice with seats swapped, cancelling most card luck.
 
 Usage: python -m poker_agent.match --a blueprint --b equity --deals 10000 --seed 1
-       (bot spec "blueprint:<dir>" loads that blueprint with PK_ABSTRACTION_DIR / PK_BETTING)
+       (bot spec "blueprint:<dir>" loads that blueprint with PK_ABSTRACTION_DIR / PK_BETTING;
+        "blueprint:<dir>@<abstraction_dir>@<betting>" sets them per bot)
 """
 
 from __future__ import annotations
@@ -15,7 +16,8 @@ import statistics
 from dataclasses import dataclass
 
 from poker_agent import _pk
-from poker_agent.bots import BOTS, BlueprintBot, Bot, Observation
+from poker_agent.bots import BOTS, BlueprintBot, Bot, Observation, SearchBot
+from poker_agent.notify import Telegram
 
 BIG_BLIND = 100
 BOARD_LEN = [0, 3, 4, 5]
@@ -55,10 +57,20 @@ def play_mirrored(a: Bot, b: Bot, deals: int, seed: int) -> MatchResult:
                        bb_per_100=total_chips / BIG_BLIND / (2 * deals) * 100, ci95=ci)
 
 
+def blueprint_args(spec: str) -> tuple[str, str, str]:
+    """(blueprint_dir, abstraction_dir, betting) from "blueprint:<dir>[@<abs>@<betting>]"."""
+    parts = spec.split(":", 1)[1].split("@")
+    if len(parts) == 3:
+        return parts[0], parts[1], parts[2]
+    return parts[0], os.environ["PK_ABSTRACTION_DIR"], os.environ.get("PK_BETTING", "small")
+
+
 def make_bot(spec: str) -> Bot:
     if spec.startswith("blueprint:"):
-        return BlueprintBot(spec.split(":", 1)[1], os.environ["PK_ABSTRACTION_DIR"],
-                            os.environ.get("PK_BETTING", "small"))
+        return BlueprintBot(*blueprint_args(spec))
+    if spec.startswith("search:"):  # same form as blueprint:, plus an optional "#<iterations>"
+        body, _, iters = spec.partition("#")
+        return SearchBot(*blueprint_args(body), iterations=int(iters or 200))
     return BOTS[spec]()
 
 
@@ -68,10 +80,15 @@ def main() -> None:
     p.add_argument("--b", required=True)
     p.add_argument("--deals", type=int, default=10000)
     p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--notify", metavar="CONFIG", help="also send the result to Telegram "
+                   "(TELEGRAM_TOKEN / TELEGRAM_CHAT_ID from this config.env or the environment)")
     args = p.parse_args()
     r = play_mirrored(make_bot(args.a), make_bot(args.b), args.deals, args.seed)
-    print(f"{args.a} vs {args.b}: {r.bb_per_100:+.2f} ± {r.ci95:.2f} bb/100 "
-          f"over {2 * r.deals} hands ({r.a_chips:+d} chips)")
+    line = (f"{args.a} vs {args.b}: {r.bb_per_100:+.2f} ± {r.ci95:.2f} bb/100 "
+            f"over {2 * r.deals} hands ({r.a_chips:+d} chips)")
+    print(line, flush=True)
+    if args.notify:
+        Telegram.from_config(args.notify).send(f"match (seed {args.seed}): {line}")
 
 
 if __name__ == "__main__":

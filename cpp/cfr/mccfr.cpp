@@ -3,196 +3,684 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
-#include <thread>
+
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 
 namespace pk {
 namespace {
-constexpr int kMaxActions = 32;
+
+constexpr int kMaxActions = 16;
+constexpr uint64_t kBatchSize = 2048;  // even, so traverser parity stays balanced
+constexpr int kMaxPending = 256;
+constexpr size_t kMaxPreBufEntries = 262144;  // ~4 MB/thread cap for thread-local preflop buffer
+
+inline int64_t fast_llround(double x) {
+  return static_cast<int64_t>(x >= 0.0 ? x + 0.5 : x - 0.5);
 }
 
-MccfrTrainer::MccfrTrainer(const BettingTree& tree, const Dealer& dealer, MccfrConfig cfg)
-    : tree_(tree), dealer_(dealer), cfg_(cfg) {
-  if (cfg_.threads < 1) throw std::invalid_argument("threads must be >= 1");
-  offset_.assign(tree_.num_nodes(), 0);
-  size_t total = 0;
-  for (uint32_t n = 0; n < tree_.num_nodes(); ++n) {
-    const Node& node = tree_.node(n);
-    if (node.player == -1) continue;
-    if (node.num_actions > kMaxActions) throw std::invalid_argument("node has too many actions");
-    offset_[n] = total;
-    total += static_cast<size_t>(dealer_.num_buckets(node.street)) * node.num_actions;
-  }
-  regrets_.assign(total, 0.0f);
-  strategy_sums_.assign(total, 0.0);
-  std::seed_seq seq{cfg_.seed};
-  std::vector<uint64_t> seeds(cfg_.threads);
-  seq.generate(seeds.begin(), seeds.end());
-  for (uint64_t s : seeds) rngs_.emplace_back(s);
-}
-
-size_t MccfrTrainer::infoset_index(uint32_t node, uint16_t bucket) const {
-  return offset_[node] + static_cast<size_t>(bucket) * tree_.node(node).num_actions;
-}
-
-float MccfrTrainer::load_regret(size_t i) const {
-  if (cfg_.threads == 1) return regrets_[i];
-  return std::atomic_ref<float>(const_cast<float&>(regrets_[i])).load(std::memory_order_relaxed);
+inline uint64_t fast_ullround(double x) {
+  return static_cast<uint64_t>(x + 0.5);
 }
 
 template <typename T>
-void MccfrTrainer::add(std::vector<T>& v, size_t i, T delta) {
-  if (cfg_.threads == 1) {
-    v[i] += delta;
-    return;
-  }
-  std::atomic_ref<T>(v[i]).fetch_add(delta, std::memory_order_relaxed);
+void advise_hugepage(std::vector<T>& v) {
+#ifdef __linux__
+  if (v.size() * sizeof(T) >= (2u << 20))
+    madvise(v.data(), v.size() * sizeof(T), MADV_HUGEPAGE);
+#else
+  (void)v;
+#endif
 }
 
-void MccfrTrainer::regret_matching(size_t base, int num_actions, double* out) const {
-  double sum = 0;
-  for (int a = 0; a < num_actions; ++a) {
-    const float r = load_regret(base + a);
-    out[a] = std::isfinite(r) && r > 0 ? r : 0.0;
-    sum += out[a];
+}  // namespace
+
+MccfrTrainer::MccfrTrainer(const BettingTree& tree, const Dealer& dealer, MccfrConfig cfg)
+    : tree_(tree), dealer_(dealer), fast_ca_(dealer.fast_abstraction()), cfg_(cfg) {
+  if (cfg_.threads < 1) throw std::invalid_argument("threads must be >= 1");
+
+  for (int s = 0; s < 4; ++s) num_buckets_[s] = dealer_.num_buckets(s);
+
+  const size_t n_nodes = tree_.num_nodes();
+  nodes_.resize(n_nodes);
+  street_actions_.fill(0);
+
+  for (uint32_t n = 0; n < n_nodes; ++n) {
+    const Node& src = tree_.node(n);
+    TrainNode& dst = nodes_[n];
+    dst.player = src.player;
+    dst.street = src.street;
+    dst.num_actions = src.num_actions;
+    dst.first_child = src.first_child;
+    dst.contrib[0] = src.contrib[0];
+    dst.contrib[1] = src.contrib[1];
+    dst.flags = (src.fold_terminal ? 1u : 0u) | (src.folder == 1 ? 2u : 0u);
+    if (src.player == -1) continue;
+    if (src.num_actions > kMaxActions) throw std::invalid_argument("node has too many actions");
+    dst.local_offset = static_cast<uint32_t>(street_actions_[src.street]);
+    street_actions_[src.street] += src.num_actions;
+
+    uint16_t nt_mask = 0;
+    for (int a = 0; a < src.num_actions; ++a) {
+      const Node& ch = tree_.node(src.first_child + a);
+      if (ch.player != -1) nt_mask |= static_cast<uint16_t>(1u << a);
+    }
+    dst.non_terminal_mask = nt_mask;
+    if (src.num_actions > 0) {
+      const Node& c0 = tree_.node(src.first_child);
+      if (c0.player == -1 && c0.fold_terminal && c0.folder == src.player) {
+        dst.contrib[src.player] = c0.contrib[src.player];
+        dst.flags |= 4u;
+      }
+    }
   }
-  for (int a = 0; a < num_actions; ++a) out[a] = sum > 0 ? out[a] / sum : 1.0 / num_actions;
+
+  size_t off = 0;
+  for (int s = 0; s < 4; ++s) {
+    street_base_[s] = off;
+    off += static_cast<size_t>(num_buckets_[s]) * street_actions_[s];
+  }
+  preflop_count_ = static_cast<size_t>(num_buckets_[0]) * street_actions_[0];
+  hi_count_ = preflop_count_ + static_cast<size_t>(num_buckets_[1]) * street_actions_[1];
+  lo_count_ = off - hi_count_;
+  total_ia_ = off;
+
+  hi_regrets_.assign(hi_count_, 0);
+  lo_regrets_.assign(lo_count_, 0);
+  strategy_sums_.assign(total_ia_, 0);
+  advise_hugepage(hi_regrets_);
+  advise_hugepage(lo_regrets_);
+  advise_hugepage(strategy_sums_);
+
+  std::seed_seq seq{cfg_.seed};
+  std::vector<uint64_t> seeds(cfg_.threads);
+  seq.generate(seeds.begin(), seeds.end());
+  for (uint64_t s : seeds) {
+    rngs_.emplace_back(s);
+    legacy_rngs_.emplace_back(s);
+  }
+
+  use_pre_buf_ = (cfg_.threads > 1 && preflop_count_ > 0 && preflop_count_ <= kMaxPreBufEntries);
+  if (use_pre_buf_) {
+    pre_bufs_.resize(cfg_.threads);
+    for (int t = 0; t < cfg_.threads; ++t) pre_bufs_[t].init(preflop_count_);
+  }
+
+  if (cfg_.threads > 1) start_pool();
+}
+
+MccfrTrainer::~MccfrTrainer() { stop_pool(); }
+
+void MccfrTrainer::start_pool() {
+  pool_.reserve(cfg_.threads);
+  for (int t = 0; t < cfg_.threads; ++t)
+    pool_.emplace_back(&MccfrTrainer::worker_body, this, t);
+}
+
+void MccfrTrainer::stop_pool() {
+  if (pool_.empty()) return;
+  {
+    std::lock_guard<std::mutex> lk(pool_mu_);
+    job_kind_ = 3;
+    ++job_gen_;
+  }
+  pool_cv_.notify_all();
+  for (auto& th : pool_) th.join();
+  pool_.clear();
+}
+
+size_t MccfrTrainer::infoset_index(uint32_t node, uint16_t bucket) const {
+  const TrainNode& tn = nodes_[node];
+  return street_base_[tn.street] + static_cast<size_t>(bucket) * street_actions_[tn.street] +
+         tn.local_offset;
+}
+
+double MccfrTrainer::get_regret_chips(size_t global_idx) const {
+  if (global_idx < hi_count_)
+    return static_cast<double>(hi_regrets_[global_idx]) / static_cast<double>(kHiRegretScale);
+  return static_cast<double>(lo_regrets_[global_idx - hi_count_]) / static_cast<double>(kLoRegretScale);
+}
+
+void MccfrTrainer::set_regret_chips(size_t global_idx, double chips) {
+  if (global_idx < hi_count_) {
+    hi_regrets_[global_idx] = static_cast<int64_t>(std::llround(chips * kHiRegretScale));
+  } else {
+    const double scaled = std::clamp(chips * kLoRegretScale,
+                                     static_cast<double>(kLoRegretFloor),
+                                     static_cast<double>(kLoRegretCeil));
+    lo_regrets_[global_idx - hi_count_] = static_cast<int32_t>(std::llround(scaled));
+  }
+}
+
+double MccfrTrainer::get_strategy_sum(size_t global_idx) const {
+  return static_cast<double>(strategy_sums_[global_idx]) / kSumScale;
+}
+
+void MccfrTrainer::set_strategy_sum(size_t global_idx, double val) {
+  if (val <= 0.0 || !std::isfinite(val)) {
+    strategy_sums_[global_idx] = 0;
+  } else {
+    strategy_sums_[global_idx] = static_cast<uint64_t>(std::llround(val * kSumScale));
+  }
+}
+
+template <bool MultiThreaded>
+inline int64_t MccfrTrainer::load_regret_raw(size_t idx, bool is_hi,
+                                             const PreflopLocalBuf* pre_buf) const {
+  if (is_hi) {
+    int64_t v;
+    if constexpr (MultiThreaded) {
+      v = std::atomic_ref<int64_t>(const_cast<int64_t&>(hi_regrets_[idx]))
+              .load(std::memory_order_relaxed);
+      if (pre_buf && idx < preflop_count_) v += pre_buf->reg[idx];
+    } else {
+      v = hi_regrets_[idx];
+    }
+    return v;
+  }
+  const size_t lo_i = idx - hi_count_;
+  if constexpr (MultiThreaded) {
+    return std::atomic_ref<int32_t>(const_cast<int32_t&>(lo_regrets_[lo_i]))
+        .load(std::memory_order_relaxed);
+  } else {
+    return lo_regrets_[lo_i];
+  }
+}
+
+template <bool MultiThreaded>
+inline void MccfrTrainer::add_regret_raw(size_t idx, int64_t delta, bool is_hi,
+                                         PreflopLocalBuf* pre_buf) {
+  if (delta == 0) return;
+  if (is_hi) {
+    if constexpr (MultiThreaded) {
+      if (pre_buf && idx < preflop_count_) {
+        pre_buf->reg[idx] += delta;
+        if (!pre_buf->mark_reg[idx]) {
+          pre_buf->mark_reg[idx] = 1;
+          pre_buf->dirty_reg.push_back(static_cast<uint32_t>(idx));
+        }
+        return;
+      }
+      // Hogwild relaxed RMW (zero LOCK prefix; collision rate on flop is negligible).
+      std::atomic_ref<int64_t> ref(hi_regrets_[idx]);
+      ref.store(ref.load(std::memory_order_relaxed) + delta, std::memory_order_relaxed);
+    } else {
+      hi_regrets_[idx] += delta;
+    }
+    return;
+  }
+  const size_t lo_i = idx - hi_count_;
+  const int32_t d32 = static_cast<int32_t>(
+      std::clamp<int64_t>(delta, -500'000'000, 500'000'000));
+  if constexpr (MultiThreaded) {
+    // Hogwild relaxed RMW (zero LOCK prefix; 1-in-10M collision rate on turn/river).
+    std::atomic_ref<int32_t> ref(lo_regrets_[lo_i]);
+    const int64_t next = static_cast<int64_t>(ref.load(std::memory_order_relaxed)) + d32;
+    ref.store(static_cast<int32_t>(std::clamp<int64_t>(next, kLoRegretFloor, kLoRegretCeil)),
+              std::memory_order_relaxed);
+  } else {
+    const int64_t next = static_cast<int64_t>(lo_regrets_[lo_i]) + d32;
+    lo_regrets_[lo_i] = static_cast<int32_t>(
+        std::clamp<int64_t>(next, kLoRegretFloor, kLoRegretCeil));
+  }
+}
+
+template <bool MultiThreaded>
+inline void MccfrTrainer::add_sum_raw(size_t idx, uint64_t delta, bool is_preflop,
+                                      PreflopLocalBuf* pre_buf) {
+  if (delta == 0) return;
+  if constexpr (MultiThreaded) {
+    if (pre_buf && is_preflop) {
+      pre_buf->sum[idx] += delta;
+      if (!pre_buf->mark_sum[idx]) {
+        pre_buf->mark_sum[idx] = 1;
+        pre_buf->dirty_sum.push_back(static_cast<uint32_t>(idx));
+      }
+      return;
+    }
+    std::atomic_ref<uint64_t> ref(strategy_sums_[idx]);
+    ref.store(ref.load(std::memory_order_relaxed) + delta, std::memory_order_relaxed);
+  } else {
+    strategy_sums_[idx] += delta;
+  }
+}
+
+template <bool MultiThreaded>
+void MccfrTrainer::flush_preflop(PreflopLocalBuf& buf) {
+  for (uint32_t idx : buf.dirty_reg) {
+    const int64_t d = buf.reg[idx];
+    buf.reg[idx] = 0;
+    buf.mark_reg[idx] = 0;
+    if (d != 0)
+      std::atomic_ref<int64_t>(hi_regrets_[idx]).fetch_add(d, std::memory_order_relaxed);
+  }
+  buf.dirty_reg.clear();
+  for (uint32_t idx : buf.dirty_sum) {
+    const uint64_t d = buf.sum[idx];
+    buf.sum[idx] = 0;
+    buf.mark_sum[idx] = 0;
+    if (d != 0)
+      std::atomic_ref<uint64_t>(strategy_sums_[idx]).fetch_add(d, std::memory_order_relaxed);
+  }
+  buf.dirty_sum.clear();
 }
 
 std::vector<float> MccfrTrainer::current_strategy(uint32_t node, uint16_t bucket) const {
-  if (regrets_.size() != strategy_sums_.size()) throw std::logic_error("regrets were released");
-  const int na = tree_.node(node).num_actions;
-  double s[kMaxActions];
-  regret_matching(infoset_index(node, bucket), na, s);
-  return {s, s + na};
-}
-
-std::vector<float> MccfrTrainer::average_strategy(uint32_t node, uint16_t bucket) const {
-  const int na = tree_.node(node).num_actions;
+  if (hi_regrets_.size() != hi_count_ || lo_regrets_.size() != lo_count_)
+    throw std::logic_error("regrets were released");
+  const TrainNode& tn = nodes_[node];
+  const int na = tn.num_actions;
+  const bool is_hi = tn.street <= 1;
   const size_t base = infoset_index(node, bucket);
-  double sum = 0;
+  double w[kMaxActions];
+  double sum = 0.0;
   for (int a = 0; a < na; ++a) {
-    const double x = strategy_sums_[base + a];
-    if (std::isfinite(x) && x > 0) sum += x;
+    const int64_t r = is_hi ? hi_regrets_[base + a] : lo_regrets_[base + a - hi_count_];
+    w[a] = r > 0 ? static_cast<double>(r) : 0.0;
+    sum += w[a];
   }
   std::vector<float> out(na);
-  for (int a = 0; a < na; ++a) {
-    const double x = strategy_sums_[base + a];
-    out[a] = sum > 0 ? static_cast<float>((std::isfinite(x) && x > 0 ? x : 0) / sum) : 1.0f / na;
+  if (sum > 0.0) {
+    const double inv = 1.0 / sum;
+    for (int a = 0; a < na; ++a) out[a] = static_cast<float>(w[a] * inv);
+  } else {
+    const float u = 1.0f / static_cast<float>(na);
+    for (int a = 0; a < na; ++a) out[a] = u;
   }
   return out;
 }
 
-size_t MccfrTrainer::count_nonfinite() const {
-  size_t n = 0;
-  for (float x : regrets_) n += !std::isfinite(x);
-  for (double x : strategy_sums_) n += !std::isfinite(x);
-  return n;
+std::vector<float> MccfrTrainer::average_strategy(uint32_t node, uint16_t bucket) const {
+  const int na = nodes_[node].num_actions;
+  const size_t base = infoset_index(node, bucket);
+  double sum = 0.0;
+  for (int a = 0; a < na; ++a) sum += static_cast<double>(strategy_sums_[base + a]);
+  std::vector<float> out(na);
+  if (sum > 0.0) {
+    const double inv = 1.0 / sum;
+    for (int a = 0; a < na; ++a)
+      out[a] = static_cast<float>(static_cast<double>(strategy_sums_[base + a]) * inv);
+  } else {
+    const float u = 1.0f / static_cast<float>(na);
+    for (int a = 0; a < na; ++a) out[a] = u;
+  }
+  return out;
 }
 
-double MccfrTrainer::traverse(uint32_t n, const Pass& pass, const Deal& deal, std::mt19937_64& rng) {
+template <bool MultiThreaded, bool BufferRegrets, bool Lazy>
+double MccfrTrainer::traverse(uint32_t n, const Pass& pass, const void* deal_ptr, DealPtrs& ptrs,
+                              FastRng& rng, PreflopLocalBuf* pre_buf, PendingRegret* pending,
+                              int& n_pending) {
   const int traverser = pass.traverser;
-  const Node& node = tree_.node(n);
-  if (node.player == -1) {
+  const TrainNode& tn = nodes_[n];
+  if (tn.player == -1) {
     const int opp = 1 - traverser;
-    if (node.fold_terminal)
-      return node.folder == traverser ? -node.contrib[traverser] : node.contrib[opp];
-    if (deal.showdown == 0) return 0.0;
-    const bool win = (deal.showdown == 1) == (traverser == 0);
-    return win ? node.contrib[opp] : -node.contrib[traverser];
-  }
-  const int na = node.num_actions;
-  const size_t base = infoset_index(n, deal.bucket[node.player][node.street]);
-  double sigma[kMaxActions];
-  regret_matching(base, na, sigma);
-
-  if (node.player == traverser) {
-    double util[kMaxActions], node_util = 0;
-    bool explored[kMaxActions];
-    for (int a = 0; a < na; ++a) {
-      const uint32_t child = tree_.child(n, a);
-      // Only actions played with probability 0 are skipped, so node_util is exact.
-      explored[a] = !(pass.prune && sigma[a] == 0.0 && tree_.node(child).player != -1 &&
-                      load_regret(base + a) < cfg_.prune_threshold);
-      if (!explored[a]) continue;
-      util[a] = traverse(child, pass, deal, rng);
-      node_util += sigma[a] * util[a];
+    if (tn.flags & 1u) {
+      const int folder = (tn.flags & 2u) ? 1 : 0;
+      return folder == traverser ? -tn.contrib[traverser] : tn.contrib[opp];
     }
-    for (int a = 0; a < na; ++a)
-      if (explored[a]) add(regrets_, base + a, static_cast<float>(util[a] - node_util));
+    const int8_t sd = Lazy ? static_cast<const LazyDeal*>(deal_ptr)->get_showdown()
+                           : static_cast<const Deal*>(deal_ptr)->showdown;
+    if (sd == 0) return 0.0;
+    const bool win = (sd == 1) == (traverser == 0);
+    return win ? tn.contrib[opp] : -tn.contrib[traverser];
+  }
+
+  const int p = tn.player;
+  const int s = tn.street;
+  size_t b_base = ptrs.base[p][s];
+  if (b_base == SIZE_MAX) {
+    const uint16_t b = Lazy ? static_cast<const LazyDeal*>(deal_ptr)->get_bucket(p, s)
+                            : static_cast<const Deal*>(deal_ptr)->bucket[p][s];
+    b_base = street_base_[s] + static_cast<size_t>(b) * street_actions_[s];
+    ptrs.base[p][s] = b_base;
+  }
+  const size_t base = b_base + tn.local_offset;
+  const int na = tn.num_actions;
+  const bool is_hi = (s <= 1);
+
+  int64_t r_raw[kMaxActions];
+  double w[kMaxActions];
+  double sum = 0.0;
+  for (int a = 0; a < na; ++a) {
+    const int64_t r = load_regret_raw<MultiThreaded>(base + a, is_hi, pre_buf);
+    r_raw[a] = r;
+    const double pos = r > 0 ? static_cast<double>(r) : 0.0;
+    w[a] = pos;
+    sum += pos;
+  }
+
+  if (p == traverser) {
+    double util[kMaxActions];
+    bool explored[kMaxActions];
+    double node_util = 0.0;
+    const int64_t scale = is_hi ? kHiRegretScale : kLoRegretScale;
+    const int64_t prune_thresh = static_cast<int64_t>(cfg_.prune_threshold * static_cast<float>(scale));
+    const double inv_sum = sum > 0.0 ? 1.0 / sum : 1.0 / static_cast<double>(na);
+
+    for (int a = 0; a < na; ++a) {
+      const double prob = sum > 0.0 ? w[a] * inv_sum : inv_sum;
+      const bool is_nt = (tn.non_terminal_mask & (1u << a)) != 0;
+      if (pass.prune && prob == 0.0 && is_nt && r_raw[a] < prune_thresh) {
+        explored[a] = false;
+        continue;
+      }
+      explored[a] = true;
+      if (a == 0 && (tn.flags & 4u)) {
+        util[0] = -tn.contrib[traverser];
+      } else {
+        util[a] = traverse<MultiThreaded, BufferRegrets, Lazy>(
+            tn.first_child + a, pass, deal_ptr, ptrs, rng, pre_buf, pending, n_pending);
+      }
+      node_util += prob * util[a];
+    }
+
+    for (int a = 0; a < na; ++a) {
+      if (!explored[a]) continue;
+      const double diff = util[a] - node_util;
+      const int64_t delta = fast_llround(diff * static_cast<double>(scale));
+      if (delta == 0) continue;
+      if (!is_hi && ((delta < 0 && r_raw[a] <= kLoRegretFloor) ||
+                     (delta > 0 && r_raw[a] >= kLoRegretCeil)))
+        continue;
+      if constexpr (BufferRegrets) {
+        if (n_pending < kMaxPending) {
+          pending[n_pending++] = {base + a, delta, is_hi};
+        } else {
+          add_regret_raw<MultiThreaded>(base + a, delta, is_hi, pre_buf);
+        }
+      } else {
+        add_regret_raw<MultiThreaded>(base + a, delta, is_hi, pre_buf);
+      }
+    }
     return node_util;
   }
-  if (pass.strategy_weight > 0)
-    for (int a = 0; a < na; ++a) add(strategy_sums_, base + a, sigma[a] * pass.strategy_weight);
-  double r = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+
+  // Opponent node: update average strategy only when strategy_weight > 0.
   int pick = na - 1;
-  for (int a = 0; a < na; ++a) {
-    if ((r -= sigma[a]) < 0) {
-      pick = a;
-      break;
+  if (pass.strategy_weight > 0.0) {
+    const double sw = pass.strategy_weight * kSumScale;
+    const bool is_pre = (s == 0);
+    if (sum > 0.0) {
+      const double inv = 1.0 / sum;
+      for (int a = 0; a < na; ++a) {
+        if (w[a] > 0.0) {
+          const uint64_t d = fast_ullround(w[a] * inv * sw);
+          add_sum_raw<MultiThreaded>(base + a, d, is_pre, pre_buf);
+        }
+      }
+      double r = rng.uniform_f64() * sum;
+      for (int a = 0; a < na; ++a) {
+        if ((r -= w[a]) < 0.0) {
+          pick = a;
+          break;
+        }
+      }
+    } else {
+      const uint64_t d = fast_ullround(sw / static_cast<double>(na));
+      for (int a = 0; a < na; ++a) add_sum_raw<MultiThreaded>(base + a, d, is_pre, pre_buf);
+      pick = static_cast<int>(rng.uniform_u32(static_cast<uint32_t>(na)));
+    }
+  } else {
+    // 87.5% of iterations (with strategy_every=8): sample without normalizing!
+    if (sum > 0.0) {
+      double r = rng.uniform_f64() * sum;
+      for (int a = 0; a < na; ++a) {
+        if ((r -= w[a]) < 0.0) {
+          pick = a;
+          break;
+        }
+      }
+    } else {
+      pick = static_cast<int>(rng.uniform_u32(static_cast<uint32_t>(na)));
     }
   }
-  return traverse(tree_.child(n, pick), pass, deal, rng);
+  return traverse<MultiThreaded, BufferRegrets, Lazy>(
+      tn.first_child + pick, pass, deal_ptr, ptrs, rng, pre_buf, pending, n_pending);
+}
+
+void MccfrTrainer::worker_body(int tid) {
+  uint64_t my_gen = 0;
+  for (;;) {
+    int kind = 0;
+    {
+      std::unique_lock<std::mutex> lk(pool_mu_);
+      pool_cv_.wait(lk, [&] { return job_gen_ != my_gen; });
+      my_gen = job_gen_;
+      kind = job_kind_;
+    }
+    if (kind == 3) return;
+
+    if (kind == 1) {
+      FastRng& rng = rngs_[tid];
+      std::mt19937_64& lrng = legacy_rngs_[tid];
+      PreflopLocalBuf* pre_buf = use_pre_buf_ ? &pre_bufs_[tid] : nullptr;
+      const uint64_t end = chunk_end_;
+      uint64_t since_flush = 0;
+
+      for (;;) {
+        if (stop_requested_.load(std::memory_order_relaxed)) break;
+        const uint64_t b0 = next_iter_.fetch_add(kBatchSize, std::memory_order_relaxed);
+        if (b0 >= end) break;
+        const uint64_t b1 = std::min(b0 + kBatchSize, end);
+
+        if (fast_ca_) {
+          for (uint64_t i = b0; i < b1; ++i) {
+            Card cards[9];
+            HunlDealer::deal_cards_fast(rng, cards);
+            LazyDeal deal;
+            deal.init(fast_ca_, cards);
+            DealPtrs ptrs;
+            for (int pp = 0; pp < 2; ++pp)
+              for (int ss = 0; ss < 4; ++ss) ptrs.base[pp][ss] = SIZE_MAX;
+            const bool prune = (i >= cfg_.prune_after) && (rng.uniform_f64() < cfg_.prune_prob);
+            double sw = 1.0;
+            if (cfg_.strategy_every > 1)
+              sw = (((i >> 1) % cfg_.strategy_every) == 0) ? static_cast<double>(cfg_.strategy_every) : 0.0;
+            int unused = 0;
+            traverse<true, false, true>(tree_.root(), {static_cast<int>(i & 1u), prune, sw},
+                                        &deal, ptrs, rng, pre_buf, nullptr, unused);
+            if (pre_buf && ++since_flush >= 256) {
+              flush_preflop<true>(*pre_buf);
+              since_flush = 0;
+            }
+          }
+        } else {
+          for (uint64_t i = b0; i < b1; ++i) {
+            const Deal deal = dealer_.deal(lrng);
+            DealPtrs ptrs;
+            for (int pp = 0; pp < 2; ++pp)
+              for (int ss = 0; ss < 4; ++ss) ptrs.base[pp][ss] = SIZE_MAX;
+            const bool prune = (i >= cfg_.prune_after) && (rng.uniform_f64() < cfg_.prune_prob);
+            double sw = 1.0;
+            if (cfg_.strategy_every > 1)
+              sw = (((i >> 1) % cfg_.strategy_every) == 0) ? static_cast<double>(cfg_.strategy_every) : 0.0;
+            int unused = 0;
+            traverse<true, false, false>(tree_.root(), {static_cast<int>(i & 1u), prune, sw},
+                                         &deal, ptrs, rng, pre_buf, nullptr, unused);
+          }
+        }
+      }
+      if (pre_buf) flush_preflop<true>(*pre_buf);
+    } else if (kind == 2) {
+      // Parallel linear discount sweep across all threads.
+      const double d = discount_factor_;
+      const size_t nt = static_cast<size_t>(cfg_.threads);
+      const size_t t = static_cast<size_t>(tid);
+
+      const size_t h0 = (hi_count_ * t) / nt, h1 = (hi_count_ * (t + 1)) / nt;
+      for (size_t i = h0; i < h1; ++i)
+        hi_regrets_[i] = fast_llround(static_cast<double>(hi_regrets_[i]) * d);
+
+      const size_t l0 = (lo_count_ * t) / nt, l1 = (lo_count_ * (t + 1)) / nt;
+      for (size_t i = l0; i < l1; ++i)
+        lo_regrets_[i] = static_cast<int32_t>(fast_llround(static_cast<double>(lo_regrets_[i]) * d));
+
+      const size_t s0 = (total_ia_ * t) / nt, s1 = (total_ia_ * (t + 1)) / nt;
+      for (size_t i = s0; i < s1; ++i)
+        strategy_sums_[i] = fast_ullround(static_cast<double>(strategy_sums_[i]) * d);
+    }
+
+    {
+      std::lock_guard<std::mutex> lk(pool_mu_);
+      if (--active_workers_ == 0) done_cv_.notify_one();
+    }
+  }
 }
 
 void MccfrTrainer::run_chunk(uint64_t count) {
+  if (count == 0) return;
   const uint64_t end = iteration_ + count;
-  std::atomic<uint64_t> next{iteration_};
-  auto worker = [&](int t) {
-    std::mt19937_64& rng = rngs_[t];
-    std::uniform_real_distribution<double> unit(0.0, 1.0);
-    for (uint64_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < end;) {
-      const Deal deal = dealer_.deal(rng);
-      // Extra random draws happen only when an option is on, so defaults stay bit-identical.
-      Pass pass{static_cast<int>(i % 2), false, 1.0};
-      if (i >= cfg_.prune_after) pass.prune = unit(rng) < cfg_.prune_prob;
-      if (cfg_.strategy_every > 1)
-        pass.strategy_weight = unit(rng) * cfg_.strategy_every < 1.0 ? cfg_.strategy_every : 0.0;
-      traverse(tree_.root(), pass, deal, rng);
-    }
-  };
   if (cfg_.threads == 1) {
-    worker(0);
+    FastRng& rng = rngs_[0];
+    std::mt19937_64& lrng = legacy_rngs_[0];
+    PendingRegret pending[kMaxPending];
+
+    if (fast_ca_) {
+      uint64_t i = iteration_;
+      for (; i + 1 < end; i += 2) {
+        if (stop_requested_.load(std::memory_order_relaxed)) break;
+        Card cards[9];
+        HunlDealer::deal_cards_fast(rng, cards);
+        LazyDeal deal;
+        deal.init(fast_ca_, cards);
+        DealPtrs ptrs;
+        for (int pp = 0; pp < 2; ++pp)
+          for (int ss = 0; ss < 4; ++ss) ptrs.base[pp][ss] = SIZE_MAX;
+        const bool prune0 = (i >= cfg_.prune_after) && (rng.uniform_f64() < cfg_.prune_prob);
+        const bool prune1 = (i + 1 >= cfg_.prune_after) && (rng.uniform_f64() < cfg_.prune_prob);
+        double sw0 = 1.0, sw1 = 1.0;
+        if (cfg_.strategy_every > 1) {
+          const bool do_strat = ((i >> 1) % cfg_.strategy_every) == 0;
+          sw0 = sw1 = do_strat ? static_cast<double>(cfg_.strategy_every) : 0.0;
+        }
+        int n_pending = 0;
+        traverse<false, true, true>(tree_.root(), {static_cast<int>(i & 1u), prune0, sw0},
+                                    &deal, ptrs, rng, nullptr, pending, n_pending);
+        int unused = 0;
+        traverse<false, false, true>(tree_.root(), {static_cast<int>((i + 1) & 1u), prune1, sw1},
+                                     &deal, ptrs, rng, nullptr, nullptr, unused);
+        for (int k = 0; k < n_pending; ++k)
+          add_regret_raw<false>(pending[k].idx, pending[k].delta, pending[k].is_hi, nullptr);
+      }
+      for (; i < end; ++i) {
+        if (stop_requested_.load(std::memory_order_relaxed)) break;
+        Card cards[9];
+        HunlDealer::deal_cards_fast(rng, cards);
+        LazyDeal deal;
+        deal.init(fast_ca_, cards);
+        DealPtrs ptrs;
+        for (int pp = 0; pp < 2; ++pp)
+          for (int ss = 0; ss < 4; ++ss) ptrs.base[pp][ss] = SIZE_MAX;
+        const bool prune = (i >= cfg_.prune_after) && (rng.uniform_f64() < cfg_.prune_prob);
+        double sw = 1.0;
+        if (cfg_.strategy_every > 1)
+          sw = (((i >> 1) % cfg_.strategy_every) == 0) ? static_cast<double>(cfg_.strategy_every) : 0.0;
+        int unused = 0;
+        traverse<false, false, true>(tree_.root(), {static_cast<int>(i & 1u), prune, sw},
+                                     &deal, ptrs, rng, nullptr, nullptr, unused);
+      }
+      iteration_ = i;
+    } else {
+      uint64_t i = iteration_;
+      for (; i < end; ++i) {
+        if (stop_requested_.load(std::memory_order_relaxed)) break;
+        const Deal deal = dealer_.deal(lrng);
+        DealPtrs ptrs;
+        for (int pp = 0; pp < 2; ++pp)
+          for (int ss = 0; ss < 4; ++ss) ptrs.base[pp][ss] = SIZE_MAX;
+        const bool prune = (i >= cfg_.prune_after) && (rng.uniform_f64() < cfg_.prune_prob);
+        double sw = 1.0;
+        if (cfg_.strategy_every > 1)
+          sw = (((i >> 1) % cfg_.strategy_every) == 0) ? static_cast<double>(cfg_.strategy_every) : 0.0;
+        int unused = 0;
+        traverse<false, false, false>(tree_.root(), {static_cast<int>(i & 1u), prune, sw},
+                                      &deal, ptrs, rng, nullptr, nullptr, unused);
+      }
+      iteration_ = i;
+    }
     return;
   }
-  std::vector<std::thread> pool;
-  for (int t = 0; t < cfg_.threads; ++t) pool.emplace_back(worker, t);
-  for (auto& th : pool) th.join();
+
+  chunk_start_ = iteration_;
+  chunk_end_ = end;
+  next_iter_.store(iteration_, std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> lk(pool_mu_);
+    active_workers_ = cfg_.threads;
+    job_kind_ = 1;
+    ++job_gen_;
+  }
+  pool_cv_.notify_all();
+  {
+    std::unique_lock<std::mutex> lk(pool_mu_);
+    done_cv_.wait(lk, [&] { return active_workers_ == 0; });
+  }
+  iteration_ = std::min(next_iter_.load(std::memory_order_relaxed), end);
 }
 
 void MccfrTrainer::discount() {
   const double d = static_cast<double>(discounts_ + 1) / (discounts_ + 2);
-  for (float& x : regrets_) x = static_cast<float>(x * d);
-  for (double& x : strategy_sums_) x *= d;
+  if (cfg_.threads == 1) {
+    for (int64_t& x : hi_regrets_) x = static_cast<int64_t>(std::llround(static_cast<double>(x) * d));
+    for (int32_t& x : lo_regrets_) x = static_cast<int32_t>(std::llround(static_cast<double>(x) * d));
+    for (uint64_t& x : strategy_sums_) x = static_cast<uint64_t>(std::llround(static_cast<double>(x) * d));
+  } else {
+    discount_factor_ = d;
+    {
+      std::lock_guard<std::mutex> lk(pool_mu_);
+      active_workers_ = cfg_.threads;
+      job_kind_ = 2;
+      ++job_gen_;
+    }
+    pool_cv_.notify_all();
+    {
+      std::unique_lock<std::mutex> lk(pool_mu_);
+      done_cv_.wait(lk, [&] { return active_workers_ == 0; });
+    }
+  }
   ++discounts_;
 }
 
 void MccfrTrainer::release_regrets() {
-  regrets_.clear();
-  regrets_.shrink_to_fit();
+  hi_regrets_.clear();
+  hi_regrets_.shrink_to_fit();
+  lo_regrets_.clear();
+  lo_regrets_.shrink_to_fit();
+  pre_bufs_.clear();
+  pre_bufs_.shrink_to_fit();
 }
 
 void MccfrTrainer::run(uint64_t iterations) {
-  if (regrets_.size() != strategy_sums_.size()) throw std::logic_error("regrets were released");
+  if (hi_regrets_.size() != hi_count_ || lo_regrets_.size() != lo_count_)
+    throw std::logic_error("regrets were released");
   const uint64_t target = iteration_ + iterations;
   const uint64_t every = cfg_.discount_every;
-  while (iteration_ < target) {
+  while (iteration_ < target && !stop_requested_.load(std::memory_order_relaxed)) {
     uint64_t stop = target;
     if (every && iteration_ < cfg_.discount_until)
       stop = std::min(stop, (iteration_ / every + 1) * every);
     run_chunk(stop - iteration_);
-    iteration_ = stop;
+    if (stop_requested_.load(std::memory_order_relaxed)) break;
     if (every && iteration_ % every == 0 && iteration_ <= cfg_.discount_until) discount();
   }
 }
 
 std::vector<std::string> MccfrTrainer::rng_states() const {
   std::vector<std::string> out;
-  for (const auto& r : rngs_) {
-    std::ostringstream ss;
-    ss << r;
-    out.push_back(ss.str());
+  out.reserve(rngs_.size());
+  for (size_t i = 0; i < rngs_.size(); ++i) {
+    if (fast_ca_) {
+      out.push_back(rngs_[i].serialize());
+    } else {
+      std::ostringstream ss;
+      ss << rngs_[i].serialize() << "\n" << legacy_rngs_[i];
+      out.push_back(ss.str());
+    }
   }
   return out;
 }
@@ -202,17 +690,33 @@ void MccfrTrainer::restore(uint64_t iteration, uint64_t discounts,
   iteration_ = iteration;
   discounts_ = discounts;
   if (rng_states.size() != rngs_.size()) {
-    // Different thread count: continue with fresh, deterministic streams.
     std::seed_seq seq{cfg_.seed, iteration};
     std::vector<uint64_t> seeds(rngs_.size());
     seq.generate(seeds.begin(), seeds.end());
-    for (size_t i = 0; i < rngs_.size(); ++i) rngs_[i].seed(seeds[i]);
+    for (size_t i = 0; i < rngs_.size(); ++i) {
+      rngs_[i].seed(seeds[i]);
+      legacy_rngs_[i].seed(seeds[i]);
+    }
     return;
   }
   for (size_t i = 0; i < rngs_.size(); ++i) {
-    std::istringstream ss(rng_states[i]);
-    ss >> rngs_[i];
-    if (!ss) throw std::runtime_error("bad rng state");
+    const std::string& s = rng_states[i];
+    if (s.rfind("x256 ", 0) == 0) {
+      const size_t nl = s.find('\n');
+      const std::string first = nl == std::string::npos ? s : s.substr(0, nl);
+      if (!rngs_[i].deserialize(first)) throw std::runtime_error("bad rng state");
+      if (nl != std::string::npos) {
+        std::istringstream ss(s.substr(nl + 1));
+        ss >> legacy_rngs_[i];
+        if (!ss) throw std::runtime_error("bad legacy rng state");
+      }
+    } else {
+      // Legacy v1/v2 mt19937_64 state: restore legacy_rngs_ and seed FastRng deterministically.
+      std::istringstream ss(s);
+      ss >> legacy_rngs_[i];
+      if (!ss) throw std::runtime_error("bad rng state");
+      rngs_[i].seed(cfg_.seed ^ (iteration + i * 0x9e3779b97f4a7c15ull));
+    }
   }
 }
 

@@ -61,6 +61,13 @@ uint64_t HandIndexer::index(int street, const Card hole[2], const Card* board) c
   return hand_index_last(&impl_->indexers[street], cards);
 }
 
+uint64_t HandIndexer::index_unchecked(int street, const Card hole[2], const Card* board) const {
+  uint8_t cards[7] = {hole[0], hole[1]};
+  const int nb = kBoardLen[street];
+  for (int i = 0; i < nb; ++i) cards[2 + i] = board[i];
+  return hand_index_last(&impl_->indexers[street], cards);
+}
+
 void HandIndexer::unindex(int street, uint64_t idx, Card hole[2], Card* board) const {
   check_street(street);
   uint8_t cards[7];

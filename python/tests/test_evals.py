@@ -1,0 +1,181 @@
+from pathlib import Path
+
+from poker_agent.cloud_eval import CloudEval
+from poker_agent.evals import (MAX_ATTEMPTS, battery, final_due, latest_result, next_snapshot_name, ordered,
+                               pending, previous, snapshot_names)
+
+RUN = "r"
+
+
+class FakeStore:
+    def __init__(self, files=()):
+        self.files = {f: "" for f in files} if not isinstance(files, dict) else dict(files)
+        self.downloads, self.copies = [], []
+
+    def _names(self, prefix):
+        return {p[len(prefix):].split("/")[0] for p in self.files if p.startswith(prefix)}
+
+    def ls(self, prefix):
+        return sorted(self._names(prefix))
+
+    def objects(self, prefix):
+        return [p for p in self.files if p.startswith(prefix)]
+
+    def exists(self, path):
+        return path in self.files
+
+    def cat(self, path):
+        return self.files.get(path)
+
+    def write(self, path, text):
+        self.files[path] = text
+
+    def copy(self, src, dst):
+        self.copies.append((src, dst))
+        self.files[dst] = self.files.get(src, "")
+
+    def download(self, path, local):
+        self.downloads.append(path)
+        Path(local).write_text("x")
+
+    def rm(self, prefix):
+        for p in [p for p in self.files if p.startswith(prefix)]:
+            del self.files[p]
+
+
+def snaps(*names):
+    return {f"snapshots/{n}/checkpoint.bin": "" for n in names}
+
+
+def test_training_order_handles_numbers_and_final():
+    names = ["r-10", "r-final", "r", "r-2", "other"]
+    assert ordered(RUN, names) == ["r", "r-2", "r-10", "r-final", "other"]
+    assert previous(RUN, names, "r-10") == "r-2"
+    assert previous(RUN, names, "r-final") == "r-10"
+    assert previous(RUN, names, "r") is None
+    assert next_snapshot_name(RUN, names) == "r-11"
+    assert next_snapshot_name(RUN, []) == "r-1"
+
+
+def test_snapshot_names_parses_ls():
+    ls = "gs://b/snapshots/:\ngs://b/snapshots/r/\ngs://b/snapshots/r-2/\n"
+    assert sorted(snapshot_names(ls, "b")) == ["r", "r-2"]
+
+
+def test_battery_sizes():
+    assert len(battery("s", None)) == 5
+    assert len(battery("s", "p")) == 7
+    b = battery("s", "p", "f")
+    assert [(m.b, m.seed) for m in b[-2:]] == [("f", 1), ("f", 2)]
+
+
+def test_pending_skips_results_and_failed():
+    st = FakeStore({**snaps("r", "r-2", "r-3"), "evals/r/results.txt": "x", "evals/r-2/FAILED": "x",
+                    "evals/r-3/attempts": "1"})
+    assert pending(st, RUN) == ["r-3"]
+
+
+def test_final_due_only_after_done_until_evaluated():
+    st = FakeStore(snaps("r"))
+    assert not final_due(st, RUN)
+    st.write("runs/r/DONE", "x")
+    assert final_due(st, RUN)
+    st.write("evals/r-final/results.txt", "x")
+    assert not final_due(st, RUN)
+
+
+def test_latest_result_in_training_order():
+    st = FakeStore({"evals/r-2/results.txt": "two", "evals/r-10/results.txt": "ten", "evals/r-11/attempts": "1"})
+    assert latest_result(st, RUN) == ("r-10", "ten")
+
+
+def make_eval(tmp_path, st, played):
+    def play(a, m):
+        played.append((a, m.b, m.seed))
+        return f"{a} vs {m.b}: +1.00 ± 2.00 bb/100"
+    sent = []
+    return CloudEval(st, RUN, tmp_path, "medium1000", "medium", sent.append, play), sent
+
+
+def test_run_all_evaluates_pending_against_previous(tmp_path):
+    st = FakeStore({**snaps("r", "r-2"), "evals/r/results.txt": "x"})
+    job, sent = make_eval(tmp_path, st, played := [])
+    assert job.run_all() == 1
+    assert len(played) == 7 and played[-1][1] == job.spec("r")
+    assert "evals/r-2/results.txt" in st.files
+    assert st.downloads == ["snapshots/r-2/checkpoint.bin", "snapshots/r/checkpoint.bin"]
+    assert "finished" in sent[-1]
+
+
+def test_final_is_snapshotted_and_also_played_against_first(tmp_path):
+    st = FakeStore({**snaps("r", "r-2"), "evals/r/results.txt": "x", "evals/r-2/results.txt": "x",
+                    "runs/r/DONE": "x", "runs/r/checkpoint.bin": "ck"})
+    job, _ = make_eval(tmp_path, st, played := [])
+    assert job.run_all() == 1
+    assert ("runs/r/checkpoint.bin", "snapshots/r-final/checkpoint.bin") in st.copies
+    opponents = [b for _, b, _ in played]
+    assert opponents.count(job.spec("r-2")) == 2 and opponents.count(job.spec("r")) == 2
+    assert not final_due(st, RUN)
+
+
+def test_gives_up_after_max_attempts(tmp_path):
+    st = FakeStore({**snaps("r"), "evals/r/attempts": f"{MAX_ATTEMPTS}\n"})
+    job, sent = make_eval(tmp_path, st, played := [])
+    assert job.run_all() == 0
+    assert played == [] and "evals/r/FAILED" in st.files and "FAILED" in sent[-1]
+    assert pending(st, RUN) == []
+
+
+def test_attempt_counter_increments(tmp_path):
+    st = FakeStore(snaps("r"))
+    job, _ = make_eval(tmp_path, st, [])
+    job.run_all()
+    assert st.files["evals/r/attempts"].strip() == "1"
+
+
+def test_prune_keeps_only_needed(tmp_path):
+    for n in ("r", "r-2", "r-3", "small-v1"):
+        (tmp_path / "blueprints" / n).mkdir(parents=True)
+    job, _ = make_eval(tmp_path, FakeStore(), [])
+    job.prune({"r-3", "r-2"})
+    assert sorted(p.name for p in (tmp_path / "blueprints").iterdir()) == ["r-2", "r-3", "small-v1"]
+
+
+def test_run_all_plays_slumbot_after_evals_and_keeps_its_bot(tmp_path):
+    st = FakeStore({**snaps("r", "r-2"), "evals/r/results.txt": "x", "slumbot/r/target": "100"})
+    played, slumbot = [], []
+
+    def play(a, m):
+        played.append(m)
+        return "x vs y: +0.00 ± 1.00 bb/100"
+
+    def play_slumbot(env, log, hands):
+        slumbot.append((env["PK_BLUEPRINT_DIR"], hands))
+        with open(log, "a") as f:
+            f.write('{"winnings": 100, "error": null}\n' * hands)
+        return 0
+
+    job = CloudEval(st, RUN, tmp_path, "medium1000", "medium", lambda m: None, play, play_slumbot,
+                    sleep=lambda s: None)
+    assert job.run_all() == 1
+    assert len(played) == 7 and slumbot == [(str(tmp_path / "blueprints" / "r"), 100)]
+    assert "slumbot/r/DONE" in st.files
+
+
+def test_search_run_plays_its_snapshot_with_the_search_bot(tmp_path):
+    st = FakeStore({**snaps("r"), "evals/r/results.txt": "x", "slumbot/r-search/target": "100"})
+    seen = []
+
+    def play_slumbot(env, log, hands):
+        seen.append((env["PK_BLUEPRINT_DIR"], env["PK_SLUMBOT_BOT"]))
+        with open(log, "a") as f:
+            f.write('{"winnings": 100, "error": null}\n' * hands)
+        return 0
+
+    job = CloudEval(st, RUN, tmp_path, "medium1000", "medium", lambda m: None, lambda a, m: "x",
+                    play_slumbot, sleep=lambda s: None)
+    job.run_all()
+    assert seen == [(str(tmp_path / "blueprints" / "r"), "search")]
+    assert "slumbot/r-search/DONE" in st.files
+    job.prune(set())
+    assert not (tmp_path / "blueprints" / "r-search").exists()

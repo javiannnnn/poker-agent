@@ -1,6 +1,9 @@
 #include "abstraction/card_abstraction.h"
 
 #include <omp.h>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -93,12 +96,15 @@ std::vector<uint16_t> cluster_street(uint64_t n, int dim, int k, Distance d, con
     buckets = fit.assignment;
   } else {
     buckets.resize(n);
+    const std::vector<float> centroid_cdfs =
+        d == Distance::EMD ? precompute_centroid_cdfs(fit) : std::vector<float>{};
 #pragma omp parallel for schedule(dynamic, 4096) reduction(|| : bad)
     for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) {
       float f[kHistBins];
       feat(static_cast<uint64_t>(i), f);
       bad = bad || !all_finite(f, dim);
-      buckets[i] = nearest(fit, f, d);
+      buckets[i] = d == Distance::EMD ? nearest_emd_cdf(centroid_cdfs, k, dim, f)
+                                      : nearest(fit, f, d);
     }
     if (bad) throw std::runtime_error("non-finite feature during assignment");
   }
@@ -205,12 +211,27 @@ CardAbstraction CardAbstraction::load(const fs::path& dir) {
     if (max_id + 1 != ca.k_[s])
       throw std::runtime_error(std::string(kBucketFile[s]) + ": bucket ids do not match meta k");
   }
+#ifdef __linux__
+  if (!ca.buckets_[3].empty())
+    madvise(ca.buckets_[3].data(), ca.buckets_[3].size() * sizeof(uint16_t), MADV_HUGEPAGE);
+#endif
+  for (int a = 0; a < kNumCards; ++a)
+    for (int b = 0; b < kNumCards; ++b) {
+      if (a == b) continue;
+      const Card h[2] = {static_cast<Card>(a), static_cast<Card>(b)};
+      ca.preflop_lut_[a * 52 + b] = static_cast<uint8_t>(ca.ix_.index(0, h, nullptr));
+    }
   return ca;
 }
 
 uint16_t CardAbstraction::bucket(int street, const Card hole[2], const Card* board) const {
+  if (street == 0) {
+    if (hole[0] >= kNumCards || hole[1] >= kNumCards || hole[0] == hole[1])
+      throw std::invalid_argument("invalid or duplicate card");
+    return preflop_lut_[hole[0] * 52 + hole[1]];
+  }
   const uint64_t i = ix_.index(street, hole, board);
-  return street == 0 ? static_cast<uint16_t>(i) : buckets_[street][i];
+  return buckets_[street][i];
 }
 
 }  // namespace pk

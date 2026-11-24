@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "cfr/betting.h"
+#include "engine/equity.h"
 #include "engine/game.h"
 
 namespace pk {
@@ -30,6 +31,11 @@ class BlueprintPolicy {
   // hand keeps one consistent mapping across decisions.
   std::vector<std::pair<Action, float>> action_probs(const HandState& real, const Card hole[2],
                                                      const Card* board) const;
+  // Probability, for each of the 1326 combos (engine combos() order), that the policy
+  // holding that combo takes real action `a` here: the batch form of action_probs, for
+  // range tracking. Combos clashing with `board` get 0. `a` must be a token action_probs
+  // can return; anything else gets probability 0 everywhere.
+  std::vector<float> range_probs(const HandState& real, const Card* board, const Action& a) const;
   // Samples from action_probs with `rng`.
   Action act(const HandState& real, const Card hole[2], const Card* board, std::mt19937_64& rng) const;
   uint32_t locate(const HandState& real) const;

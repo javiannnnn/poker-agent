@@ -21,6 +21,8 @@ class HandIndexer {
 
   uint64_t size(int street) const;
   uint64_t index(int street, const Card hole[2], const Card* board) const;
+  // Fast path for already-validated cards (no range/duplicate checks).
+  uint64_t index_unchecked(int street, const Card hole[2], const Card* board) const;
   void unindex(int street, uint64_t idx, Card hole[2], Card* board) const;
 
  private:

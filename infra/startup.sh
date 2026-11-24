@@ -13,18 +13,24 @@ if [ ! -f "$STATE/deps" ]; then
   command -v gcloud >/dev/null || snap install google-cloud-cli --classic
   touch "$STATE/deps"
 fi
+ABSD="/data/abstraction/$ABS"
+if [ ! -f "$ABSD/meta.json" ]; then
+  mkdir -p "$ABSD"
+  gcloud storage cp -r "gs://$BUCKET/abstraction/$ABS/*" "$ABSD/"
+fi
 SRC="/opt/pk/src-$SHA"
 if [ ! -x "$SRC/build/pk_train" ]; then
   rm -rf "$SRC" && mkdir -p "$SRC"
   gcloud storage cp "gs://$BUCKET/src/src-$SHA.tar.gz" /tmp/src.tar.gz
   tar -xzf /tmp/src.tar.gz -C "$SRC"
-  cmake -S "$SRC" -B "$SRC/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DPK_NATIVE=ON
+  # 2-pass PGO + LTO + -march=native build (~30 s profile run on the target tree).
+  cmake -S "$SRC" -B "$SRC/build-pgo" -G Ninja -DCMAKE_BUILD_TYPE=Release -DPK_NATIVE=ON -DPK_PGO_MODE=GENERATE -DPK_PGO_DIR="$SRC/pgo-data"
+  cmake --build "$SRC/build-pgo" --target pk_train
+  "$SRC/build-pgo/pk_train" --name pgo_probe --abstraction "$ABSD" --betting "$BETTING" --threads "$THREADS" --minutes 0.4 --checkpoint-minutes 999 --out /tmp/pgo_out $TRAIN_FLAGS || true
+  rm -rf /tmp/pgo_out
+  cmake -S "$SRC" -B "$SRC/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DPK_NATIVE=ON -DPK_PGO_MODE=USE -DPK_PGO_DIR="$SRC/pgo-data"
   cmake --build "$SRC/build" --target pk_train
-fi
-ABSD="/data/abstraction/$ABS"
-if [ ! -f "$ABSD/meta.json" ]; then
-  mkdir -p "$ABSD"
-  gcloud storage cp -r "gs://$BUCKET/abstraction/$ABS/*" "$ABSD/"
+  rm -rf "$SRC/build-pgo" "$SRC/pgo-data"
 fi
 OUT="/data/runs/$RUN"
 mkdir -p "$OUT"

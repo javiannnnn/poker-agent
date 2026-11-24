@@ -18,20 +18,17 @@ CardMask mask_of(const Card* cards, int n) {
   return m;
 }
 
-// Calls f(opponent_rank_score, a, b) for every live opponent pair; returns hero rank.
+// Calls f(opponent_rank_score, a, b) for every live opponent pair.
 template <typename F>
 void for_each_opponent(const Card hole[2], const Card board[5], F&& f) {
-  Card hero[7] = {board[0], board[1], board[2], board[3], board[4], hole[0], hole[1]};
-  const HandRank hr = eval7(hero);
-  const CardMask dead = mask_of(hero, 7);
-  Card opp[7] = {board[0], board[1], board[2], board[3], board[4]};
+  const BoardEvalState bs = BoardEvalState::from_board(board);
+  const HandRank hr = bs.eval_with(hole[0], hole[1]);
+  const CardMask dead = mask_of(board, 5) | card_bit(hole[0]) | card_bit(hole[1]);
   for (int a = 0; a < kNumCards; ++a) {
     if (dead & card_bit(a)) continue;
     for (int b = a + 1; b < kNumCards; ++b) {
       if (dead & card_bit(b)) continue;
-      opp[5] = static_cast<Card>(a);
-      opp[6] = static_cast<Card>(b);
-      const HandRank vr = eval7(opp);
+      const HandRank vr = bs.eval_with(static_cast<Card>(a), static_cast<Card>(b));
       f(hr > vr ? 1.0 : (hr == vr ? 0.5 : 0.0), a, b);
     }
   }

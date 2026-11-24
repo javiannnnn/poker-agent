@@ -11,15 +11,16 @@ namespace {
 constexpr int kBoardLen[4] = {0, 3, 4, 5};
 }
 
-HunlDealer::HunlDealer(BucketFn bucket, std::array<int, 4> num_buckets)
-    : bucket_(std::move(bucket)), num_buckets_(num_buckets) {}
+HunlDealer::HunlDealer(BucketFn bucket, std::array<int, 4> num_buckets,
+                       const CardAbstraction* fast_ca)
+    : bucket_(std::move(bucket)), num_buckets_(num_buckets), fast_ca_(fast_ca) {}
 
 HunlDealer HunlDealer::from_abstraction(const CardAbstraction& ca) {
   return HunlDealer(
       [&ca](int street, const Card hole[2], const Card* board) {
         return ca.bucket(street, hole, board);
       },
-      {ca.num_buckets(0), ca.num_buckets(1), ca.num_buckets(2), ca.num_buckets(3)});
+      {ca.num_buckets(0), ca.num_buckets(1), ca.num_buckets(2), ca.num_buckets(3)}, &ca);
 }
 
 void HunlDealer::deal_cards(std::mt19937_64& rng, Card cards[9]) {
@@ -39,9 +40,8 @@ Deal HunlDealer::deal(std::mt19937_64& rng) const {
   Deal d{};
   for (int p = 0; p < 2; ++p)
     for (int s = 0; s < 4; ++s) d.bucket[p][s] = bucket_(s, c + 2 * p, kBoardLen[s] ? board : nullptr);
-  Card h0[7] = {board[0], board[1], board[2], board[3], board[4], c[0], c[1]};
-  Card h1[7] = {board[0], board[1], board[2], board[3], board[4], c[2], c[3]};
-  const HandRank r0 = eval7(h0), r1 = eval7(h1);
+  const BoardEvalState bs = BoardEvalState::from_board(board);
+  const HandRank r0 = bs.eval_with(c[0], c[1]), r1 = bs.eval_with(c[2], c[3]);
   d.showdown = r0 > r1 ? 1 : (r0 < r1 ? -1 : 0);
   return d;
 }
