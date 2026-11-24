@@ -75,6 +75,10 @@ RiverSolution RiverSolution::solve(const HandState& root, const Card board[5], c
                 strat_w = static_cast<float>(std::pow(static_cast<double>(t) / (t + 1), 2));
     for (int p = 0; p < 2; ++p) s.cfr(0, p, s.range_[1 - p].data(), pos_w, neg_w, strat_w);
   }
+  // Playing needs only the average strategy; drop the rest (cached solutions add up).
+  for (auto* v : {&s.regret_, &s.sigma_}) std::vector<float>().swap(*v);
+  std::vector<std::vector<float>>().swap(s.val_);
+  std::vector<std::vector<float>>().swap(s.reach_);
   return s;
 }
 

@@ -5,7 +5,7 @@
 namespace pk {
 namespace {
 
-constexpr size_t kMaxCache = 256;
+constexpr size_t kMaxCache = 32;  // a hand needs only its own few states; ~2 MB each
 
 std::vector<Action> actions_of(const std::string& s) {
   std::vector<Action> out;
