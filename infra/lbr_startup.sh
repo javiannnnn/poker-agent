@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # One-off LBR VM: builds _pk at pk-src-sha, runs poker_agent.lbr against each snapshot in
-# metadata pk-lbr-targets ("name:deals[:rounds] ...", rounds like 4-4, default 3-4; small-v1 uses the small abstraction), writes
-# gs://$BUCKET/lbr/<name>[-r<rounds>]/result.txt (skipping names that have one), pings Telegram, powers off.
+# metadata pk-lbr-targets ("name:deals[:rounds[:bot]] ...", rounds like 4-4 (default 3-4),
+# bot blueprint (default) or search; small-v1 uses the small abstraction), writes
+# gs://$BUCKET/lbr/<name>[-r<rounds>][-search]/result.txt (skipping names that have one), pings Telegram, powers off.
 set -uo pipefail
 md() { curl -fs -H Metadata-Flavor:Google "http://metadata.google.internal/computeMetadata/v1/instance/attributes/$1"; }
 tg() { ( . /etc/pke.env && curl -s --max-time 15 --data-urlencode "chat_id=$TELEGRAM_CHAT_ID" \
@@ -31,8 +32,10 @@ for a in "$ABS" small; do
   fi
 done
 for t in $TARGETS; do
-  IFS=: read -r name deals rounds <<<"$t"
+  IFS=: read -r name deals rounds bot <<<"$t"
+  bot="${bot:-blueprint}"
   out="$name${rounds:+-r$rounds}"; rounds="${rounds:-3-4}"
+  [ "$bot" = blueprint ] || out="$out-$bot"
   gcloud storage ls "gs://$BUCKET/lbr/$out/result.txt" >/dev/null 2>&1 && continue
   if [ "$name" = small-v1 ]; then src="blueprints/small-v1"; abs=small; betting=small
   else src="snapshots/$name"; abs="$ABS"; betting="$BETTING"; fi
@@ -40,8 +43,8 @@ for t in $TARGETS; do
   gcloud storage cp "gs://$BUCKET/$src/checkpoint.bin" /data/bp/
   tg "[lbr] $out: starting, $deals deals, rounds $rounds"
   log="/data/lbr-$out.log"
-  PYTHONPATH="$SRC/python" python3 -u -m poker_agent.lbr --bot "blueprint:/data/bp@/data/abstraction/$abs@$betting" \
-    --deals "$deals" --rounds "$rounds" --seed 1 --progress-every 2500 2>&1 | sed "s#blueprint:/data/bp@/data/abstraction/##" | tee "$log"
+  OMP_NUM_THREADS=1 PYTHONPATH="$SRC/python" python3 -u -m poker_agent.lbr --bot "$bot:/data/bp@/data/abstraction/$abs@$betting" \
+    --deals "$deals" --rounds "$rounds" --seed 1 --workers "$(nproc)" --progress-every 2500 2>&1 | sed "s#$bot:/data/bp@/data/abstraction/##" | tee "$log"
   gcloud storage cp "$log" "gs://$BUCKET/lbr/$out/log.txt"
   tail -1 "$log" | sed "s#^#$out: #" | gcloud storage cp - "gs://$BUCKET/lbr/$out/result.txt"
   tg "[lbr] $out finished: $(tail -1 "$log")"
