@@ -14,7 +14,7 @@ def obs_for(st) -> Observation:
     return Observation(seat=st.to_act(), hole=HOLE, board=FULL_BOARD[: BOARD_LEN[st.street()]], state=st)
 
 
-@pytest.mark.parametrize("name", sorted(set(BOTS) - {"blueprint"}))
+@pytest.mark.parametrize("name", sorted(set(BOTS) - {"blueprint", "search"}))
 def test_bot_always_returns_a_legal_token(name):
     bot = BOTS[name]()
     for st in random_states(500):

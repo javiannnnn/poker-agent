@@ -93,3 +93,23 @@ def test_lbr_vs_blueprint_is_legal_and_reproducible(blueprint):
 def test_range_tracking_keeps_the_bots_real_hand(blueprint):
     """play_hand raises if an opponent action empties the range (its real combo must survive)."""
     lbr.run(PolicyOpponent(blueprint), CFG, deals=40, seed=6)
+
+
+@pytest.fixture(scope="module")
+def search_bot(blueprint):
+    from poker_agent.bots import SearchBot
+    bot = SearchBot.__new__(SearchBot)  # reuse the fixture's loaded blueprint
+    bot._seed, bot.blueprint = 0, blueprint.policy
+    bot.policy = _pk.SearchPolicy(blueprint.policy, iterations=30)
+    return bot
+
+
+def test_lbr_vs_search_bot_tracks_ranges_through_river_solves(search_bot):
+    """The river strategy LBR reads (range_probs) is the one the bot plays (act)."""
+    r = lbr.run(PolicyOpponent(search_bot), CFG, deals=15, seed=7)
+    assert r.deals == 15
+
+
+def test_parallel_workers_match_serial(blueprint):
+    opp = PolicyOpponent(blueprint)
+    assert lbr.run(opp, CFG, deals=12, seed=8, workers=2) == lbr.run(opp, CFG, deals=12, seed=8)

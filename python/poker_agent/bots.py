@@ -98,13 +98,34 @@ class BlueprintBot:
         return self.policy.act(obs.state, obs.hole, obs.board, zlib.crc32(key.encode()))
 
 
-def blueprint_from_env() -> BlueprintBot:
-    """BlueprintBot configured by PK_BLUEPRINT_DIR, PK_ABSTRACTION_DIR, PK_BETTING."""
+class SearchBot(BlueprintBot):
+    """The blueprint before the river; real-time re-solving on the river (C++ SearchPolicy)."""
+
+    name = "search"
+
+    def __init__(self, blueprint_dir: str, abstraction_dir: str, betting: str = "small",
+                 seed: int = 0, iterations: int = 200):
+        super().__init__(blueprint_dir, abstraction_dir, betting, seed)
+        self.blueprint = self.policy
+        self.policy = _pk.SearchPolicy(self.blueprint, iterations=iterations)
+
+
+def _blueprint_env() -> tuple[str, str, str]:
     try:
         bp, ab = os.environ["PK_BLUEPRINT_DIR"], os.environ["PK_ABSTRACTION_DIR"]
     except KeyError as e:
         raise RuntimeError(f"blueprint bot needs env var {e.args[0]}") from None
-    return BlueprintBot(bp, ab, os.environ.get("PK_BETTING", "small"))
+    return bp, ab, os.environ.get("PK_BETTING", "small")
+
+
+def blueprint_from_env() -> BlueprintBot:
+    """BlueprintBot configured by PK_BLUEPRINT_DIR, PK_ABSTRACTION_DIR, PK_BETTING."""
+    return BlueprintBot(*_blueprint_env())
+
+
+def search_from_env() -> SearchBot:
+    """SearchBot on the same variables, plus PK_SEARCH_ITERS (river CFR iterations)."""
+    return SearchBot(*_blueprint_env(), iterations=int(os.environ.get("PK_SEARCH_ITERS", "200")))
 
 
 BOTS: dict[str, Callable[[], Bot]] = {
@@ -112,4 +133,5 @@ BOTS: dict[str, Callable[[], Bot]] = {
     PotBetBot.name: PotBetBot,
     EquityBot.name: EquityBot,
     BlueprintBot.name: blueprint_from_env,
+    SearchBot.name: search_from_env,
 }

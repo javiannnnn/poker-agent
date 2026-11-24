@@ -14,6 +14,7 @@ are 1-indexed like the paper (1 = preflop); preflop best response (rounds 1-4) i
 supported because exact preflop rollouts are too slow.
 
 Usage: python -m poker_agent.lbr --bot blueprint:<dir>@<abs>@<betting> --deals 2000 --seed 1
+(--bot search:<dir>@<abs>@<betting>[#iterations] measures the river re-solving bot.)
 """
 from __future__ import annotations
 
@@ -183,14 +184,37 @@ def summarize(pairs: list[int]) -> LbrResult:
     return LbrResult(n, sum(pairs), sum(bb) / (2 * n) * 100, ci)
 
 
-def run(opp, cfg: LbrConfig, deals: int, seed: int, progress=None, progress_every: int = 0) -> LbrResult:
+_WORKER: tuple | None = None  # (opp, cfg) inherited by forked workers
+
+
+def _deal_pair(cards: list[int]) -> int:
+    opp, cfg = _WORKER
+    return sum(play_hand(opp, cfg, seat, cards) for seat in (0, 1))
+
+
+def run(opp, cfg: LbrConfig, deals: int, seed: int, progress=None, progress_every: int = 0,
+        workers: int = 1) -> LbrResult:
+    """Plays `deals` mirrored deals. workers > 1 forks processes after the bot is loaded, so
+    they share its (read-only) memory; results are identical to workers=1."""
+    global _WORKER
     rng = random.Random(seed)
-    pairs = []
-    for i in range(1, deals + 1):
-        cards = rng.sample(range(52), 9)
-        pairs.append(sum(play_hand(opp, cfg, seat, cards) for seat in (0, 1)))
-        if progress and progress_every and i % progress_every == 0 and i < deals:
-            progress(summarize(pairs))
+    all_cards = [rng.sample(range(52), 9) for _ in range(deals)]
+    _WORKER = (opp, cfg)
+    pairs: list[int] = []
+
+    def record(results) -> None:
+        for p in results:
+            pairs.append(p)
+            n = len(pairs)
+            if progress and progress_every and n % progress_every == 0 and n < deals:
+                progress(summarize(pairs))
+
+    if workers <= 1:
+        record(_deal_pair(c) for c in all_cards)
+    else:
+        import multiprocessing as mp
+        with mp.get_context("fork").Pool(workers) as pool:
+            record(pool.imap(_deal_pair, all_cards, chunksize=4))
     return summarize(pairs)
 
 
@@ -211,13 +235,14 @@ def main() -> None:
     p.add_argument("--bets", default="fcpa", help='"fc", "fcpa", or pot fractions like "0.5,1,a"')
     p.add_argument("--rounds", default="3-4", help="streets LBR best-responds on (paper numbering)")
     p.add_argument("--progress-every", type=int, default=0, help="print running totals every N deals")
+    p.add_argument("--workers", type=int, default=1, help="processes (forked; share the bot's memory)")
     p.add_argument("--notify", metavar="CONFIG", help="also send the result to Telegram")
     args = p.parse_args()
     fracs, allin = parse_bets(args.bets)
     cfg = LbrConfig(fracs, allin, parse_rounds(args.rounds), args.bets)
     opp = make_opponent(args.bot)
     show = lambda r: print(f"  {r.line(cfg.name, args.bot)}", flush=True)  # noqa: E731
-    r = run(opp, cfg, args.deals, args.seed, show, args.progress_every)
+    r = run(opp, cfg, args.deals, args.seed, show, args.progress_every, args.workers)
     line = r.line(cfg.name, args.bot)
     print(line, flush=True)
     if args.notify:

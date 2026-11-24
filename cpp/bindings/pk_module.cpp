@@ -12,6 +12,7 @@
 #include "engine/game.h"
 #include "cfr/betting.h"
 #include "cfr/policy.h"
+#include "cfr/search_policy.h"
 
 #include <random>
 
@@ -179,6 +180,55 @@ PYBIND11_MODULE(_pk, m) {
            py::arg("state"), py::arg("hole"), py::arg("board"))
       .def("range_probs",
            [](const BlueprintPolicy& p, const HandState& st, const std::vector<int>& board,
+              const std::string& token) {
+             auto b = to_cards(board);
+             auto a = Action::parse(token);
+             if (!a) throw py::value_error("bad action token: " + token);
+             py::gil_scoped_release release;
+             return p.range_probs(st, b.empty() ? nullptr : b.data(), *a);
+           },
+           py::arg("state"), py::arg("board"), py::arg("token"));
+
+  py::class_<SearchPolicy>(m, "SearchPolicy")
+      .def(py::init([](const BlueprintPolicy& bp, int iterations, std::vector<double> first_bet,
+                       std::vector<double> raise, int max_raises) {
+             RiverSolverConfig cfg;
+             cfg.iterations = iterations;
+             cfg.first_bet = std::move(first_bet);
+             cfg.raise = std::move(raise);
+             cfg.max_raises = max_raises;
+             return std::make_unique<SearchPolicy>(bp, cfg);
+           }),
+           py::arg("blueprint"), py::arg("iterations") = RiverSolverConfig{}.iterations,
+           py::arg("first_bet") = RiverSolverConfig{}.first_bet, py::arg("raise_") = RiverSolverConfig{}.raise,
+           py::arg("max_raises") = RiverSolverConfig{}.max_raises, py::keep_alive<1, 2>())
+      .def("act",
+           [](const SearchPolicy& p, const HandState& st, const std::vector<int>& hole,
+              const std::vector<int>& board, uint64_t seed) {
+             auto h = to_cards(hole), b = to_cards(board);
+             require_size(h, 2, "hole");
+             std::mt19937_64 rng(seed);
+             py::gil_scoped_release release;
+             return p.act(st, h.data(), b.empty() ? nullptr : b.data(), rng).str();
+           },
+           py::arg("state"), py::arg("hole"), py::arg("board"), py::arg("seed"))
+      .def("action_probs",
+           [](const SearchPolicy& p, const HandState& st, const std::vector<int>& hole,
+              const std::vector<int>& board) {
+             auto h = to_cards(hole), b = to_cards(board);
+             require_size(h, 2, "hole");
+             std::vector<std::pair<Action, float>> probs;
+             {
+               py::gil_scoped_release release;
+               probs = p.action_probs(st, h.data(), b.empty() ? nullptr : b.data());
+             }
+             py::dict d;
+             for (const auto& [a, prob] : probs) d[py::str(a.str())] = prob;  // solver actions are distinct
+             return d;
+           },
+           py::arg("state"), py::arg("hole"), py::arg("board"))
+      .def("range_probs",
+           [](const SearchPolicy& p, const HandState& st, const std::vector<int>& board,
               const std::string& token) {
              auto b = to_cards(board);
              auto a = Action::parse(token);

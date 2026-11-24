@@ -16,7 +16,7 @@ import statistics
 from dataclasses import dataclass
 
 from poker_agent import _pk
-from poker_agent.bots import BOTS, BlueprintBot, Bot, Observation
+from poker_agent.bots import BOTS, BlueprintBot, Bot, Observation, SearchBot
 from poker_agent.notify import Telegram
 
 BIG_BLIND = 100
@@ -68,6 +68,9 @@ def blueprint_args(spec: str) -> tuple[str, str, str]:
 def make_bot(spec: str) -> Bot:
     if spec.startswith("blueprint:"):
         return BlueprintBot(*blueprint_args(spec))
+    if spec.startswith("search:"):  # same form as blueprint:, plus an optional "#<iterations>"
+        body, _, iters = spec.partition("#")
+        return SearchBot(*blueprint_args(body), iterations=int(iters or 200))
     return BOTS[spec]()
 
 
