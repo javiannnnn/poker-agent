@@ -49,7 +49,7 @@ Range SearchPolicy::river_ranges(const HandState& real, const Card board[5]) con
   for (const Action& a : actions_of(hist)) {
     if (st.street() == 3) break;
     const int s = static_cast<int>(st.to_act());
-    const std::vector<float> p = bp_.range_probs(st, board, a);
+    const std::vector<float> p = bp_.translated_range_probs(st, board, a);
     std::vector<float> next(kNumCombos);
     double total = 0;
     for (int k = 0; k < kNumCombos; ++k) total += next[k] = r[s][k] * p[k];

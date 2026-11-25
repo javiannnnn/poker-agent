@@ -17,6 +17,8 @@ import statistics
 from dataclasses import dataclass
 from pathlib import Path
 
+from poker_agent.eval_chart import render_slumbot_chart
+
 BIG_BLIND = 100
 FIRST_CHUNK = 100  # smoke test: the medium tree has never finished a Slumbot hand
 CHUNK = 400  # about 25 minutes; a preemption loses at most this much
@@ -80,10 +82,21 @@ def active(store) -> list[str]:
 class SlumbotRun:
     """Plays one snapshot's run until done, a bug, or `interrupt()` (evals waiting)."""
 
-    def __init__(self, store, name: str, local_log: Path, play_chunk, send, sleep, interrupt):
+    def __init__(self, store, name: str, local_log: Path, play_chunk, send, sleep, interrupt, send_photo=None):
         self.store, self.name, self.log = store, name, Path(local_log)
         self.play_chunk, self.send, self.sleep, self.interrupt = play_chunk, send, sleep, interrupt
+        self.send_photo = send_photo
         self.prefix = f"slumbot/{name}"
+
+    def _notify_chart(self, caption: str, records: list[dict], target: int) -> None:
+        if self.send_photo and len(records) >= 2:
+            try:
+                if self.send_photo(render_slumbot_chart(self.name, records, target),
+                                   caption=caption, filename=f"slumbot_{self.name}.png"):
+                    return
+            except Exception:  # noqa: BLE001 - fall back to text
+                pass
+        self.send(caption)
 
     def target(self) -> int:
         return int((self.store.cat(f"{self.prefix}/target") or "0").strip() or 0)
@@ -112,7 +125,7 @@ class SlumbotRun:
             if t.hands >= target:
                 self.upload(t)
                 self.store.write(f"{self.prefix}/DONE", t.line() + "\n")
-                self.send(f"[slumbot] {self.name} finished: {t.line()}")
+                self._notify_chart(f"[slumbot] {self.name} finished: {t.line()}", read_records(self.log), target)
                 return "done"
             if self.interrupt():
                 return "interrupted"
@@ -142,4 +155,4 @@ class SlumbotRun:
             if prev_hands == 0:
                 self.send(f"[slumbot] {self.name}: smoke test passed: {t.line()}")
             elif t.hands // PROGRESS_EVERY > prev_hands // PROGRESS_EVERY:
-                self.send(f"[slumbot] {self.name}: {t.line()}")
+                self._notify_chart(f"[slumbot] {self.name}: {t.line()}", records, target)

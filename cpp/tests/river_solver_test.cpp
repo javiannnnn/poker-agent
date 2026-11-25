@@ -163,3 +163,32 @@ TEST(SearchPolicy, RiverRangeProbsMatchActionProbs) {
     ASSERT_NEAR(total, 1.0, 1e-5);
   }
 }
+
+TEST(RiverSolver, HandlesSparseAndEmptyRangesCleanly) {
+  const HandState root = river_state("ck/kk/kk/");
+  const auto board = parse_cards("KhKd7c4s2h");
+  Range empty;
+  for (auto& v : empty) v.assign(kNumCombos, 0.0f);
+  RiverSolverConfig sc;
+  sc.iterations = 10;
+  const RiverSolution s_empty = RiverSolution::solve(root, board.data(), empty, {}, sc);
+  EXPECT_EQ(s_empty.exploitability(), 0.0);
+  const int passive_idx = action_index(s_empty, 0, Action::Check);
+  ASSERT_GE(passive_idx, 0);
+  EXPECT_FLOAT_EQ(s_empty.prob(0, passive_idx, 0), 1.0f);
+}
+
+TEST(SearchPolicy, OffTreeTurnBetUpdatesRiverRanges) {
+  RiverSolverConfig sc;
+  sc.iterations = 20;
+  const SearchPolicy sp(tiny_blueprint(), sc);
+  const auto board = parse_cards("Ah9d6c3s2d");
+  // On-tree check-check turn vs off-tree bet-call turn should produce different river ranges.
+  const HandState st_kk = river_state("b300c/kk/kk/");
+  const HandState st_off = river_state("b300c/kk/b250c/");
+  const Range r_kk = sp.river_ranges(st_kk, board.data());
+  const Range r_off = sp.river_ranges(st_off, board.data());
+  double diff = 0.0;
+  for (int k = 0; k < kNumCombos; ++k) diff += std::fabs(r_kk[0][k] - r_off[0][k]);
+  EXPECT_GT(diff, 1e-4);
+}

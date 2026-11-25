@@ -36,8 +36,14 @@ class BlueprintPolicy {
   // range tracking. Combos clashing with `board` get 0. `a` must be a token action_probs
   // can return; anything else gets probability 0 everywhere.
   std::vector<float> range_probs(const HandState& real, const Card* board, const Action& a) const;
+  // Like range_probs, but when an off-tree bet `a` is not present in the mapped real
+  // actions, blends the two bracketing tree bet sizes via pseudo-harmonic translation.
+  std::vector<float> translated_range_probs(const HandState& real, const Card* board,
+                                            const Action& a) const;
   // Samples from action_probs with `rng`.
   Action act(const HandState& real, const Card hole[2], const Card* board, std::mt19937_64& rng) const;
+  void set_purify_threshold(float threshold) { purify_threshold_ = threshold; }
+  float purify_threshold() const { return purify_threshold_; }
   uint32_t locate(const HandState& real) const;
   const Node& node(uint32_t n) const;
   size_t strategy_bytes() const;
@@ -46,6 +52,7 @@ class BlueprintPolicy {
   struct Impl;
   explicit BlueprintPolicy(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;
+  float purify_threshold_ = 0.01f;
 };
 
 }  // namespace pk

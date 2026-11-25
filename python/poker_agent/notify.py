@@ -13,6 +13,7 @@ import os
 import sys
 import urllib.parse
 import urllib.request
+import uuid
 
 from poker_agent.cloud_run import read_env
 
@@ -46,6 +47,35 @@ class Telegram:
             return bool(self.call("sendMessage", {"chat_id": self.chat_id, "text": text}).get("ok"))
         except Exception as e:  # noqa: BLE001 - best effort by design
             print(f"telegram send failed: {type(e).__name__}", file=sys.stderr, flush=True)
+            return False
+
+    def send_photo(self, photo: bytes, caption: str = "", filename: str = "chart.png") -> bool:
+        """Upload a PNG/JPEG via sendPhoto (multipart/form-data). Best-effort, never leaks token."""
+        if not self.enabled:
+            return False
+        boundary = f"----pk{uuid.uuid4().hex}"
+        parts = [
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{self.chat_id}\r\n".encode(),
+        ]
+        if caption:
+            parts.append(
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n{caption[:1024]}\r\n".encode()
+            )
+        parts.append(
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"{filename}\"\r\n"
+            f"Content-Type: image/png\r\n\r\n".encode() + photo + f"\r\n--{boundary}--\r\n".encode()
+        )
+        body = b"".join(parts)
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{self.token}/sendPhoto",
+            data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=max(self.timeout, 30)) as r:
+                return bool(json.load(r).get("ok"))
+        except Exception as e:  # noqa: BLE001 - best effort by design
+            print(f"telegram send_photo failed: {type(e).__name__}", file=sys.stderr, flush=True)
             return False
 
     def get_updates(self, offset: int | None, wait: int = 30) -> list[dict]:
