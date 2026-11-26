@@ -57,15 +57,17 @@ class RiverSolution {
   Vec best_response(int n, int p, const Vec& opp_reach) const;
   void terminal(int n, int p, const float* opp_reach, float* out) const;
   void current_strategy(int n, float* out) const;
+  float prob_active(int n, int action, int active_idx) const;
 
   std::vector<TreeNode> nodes_;
   std::vector<float> regret_, strat_sum_;
   std::vector<float> sigma_;                   // scratch: current strategy, same layout as regret_
   std::vector<std::vector<float>> val_, reach_;  // scratch per node: values, opponent reach
-  Range range_;
-  std::vector<int> order_;      // valid combos by ascending showdown rank
-  std::vector<uint32_t> rank_;  // per combo
-  std::vector<bool> valid_;     // combo doesn't clash with the board
+  size_t num_active_ = 0;
+  std::array<int16_t, kNumCombos> combo_to_active_{};
+  std::vector<uint8_t> active_c0_, active_c1_;
+  std::vector<uint32_t> active_rank_;
+  std::array<std::vector<float>, 2> compact_range_;
 };
 
 }  // namespace pk

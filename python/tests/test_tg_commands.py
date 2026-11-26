@@ -98,3 +98,48 @@ def test_slumbot_command_parses_name_and_hands():
     assert "unknown" in cmds.handle(msg("/slumbot nope"))
     assert "between" in cmds.handle(msg("/slumbot 10"))
     assert calls == [(None, 20_000), ("snap-1", 5000)]
+
+
+def test_slumboteval_command_defaults_and_args():
+    calls = []
+    cmds = Commands("42", lambda: "", lambda n: "", lambda: ["snap-1"],
+                    slumbot_eval=lambda h, s: calls.append((h, s)) or "queued")
+    assert cmds.handle(msg("/slumboteval")) == "queued"
+    assert cmds.handle(msg("/slumboteval 10000")) == "queued"
+    assert cmds.handle(msg("/slumboteval 5000 blueprint")) == "queued"
+    assert "bad argument" in cmds.handle(msg("/slumboteval bogus"))
+    assert "between" in cmds.handle(msg("/slumboteval 50"))
+    assert calls == [(20_000, True), (10_000, True), (5000, False)]
+
+
+def test_listener_status_includes_train_and_eval_vm(tmp_path):
+    from poker_agent.auto_eval import Listener
+
+    cfg = tmp_path / "config.env"
+    cfg.write_text(
+        "PROJECT=p\nZONE=us-central1-a\nINSTANCE=pk-train\nEVAL_INSTANCE=pk-eval\n"
+        "BUCKET=b\nRUN=r\nMAX_HOURS=10\nPRICE=0.70\n"
+    )
+
+    class FakeGc:
+        def status(self, instance, zone):
+            return {"pk-train": "RUNNING", "pk-eval": "TERMINATED"}.get(instance)
+
+        def cat(self, url):
+            if url.endswith("ledger.json"):
+                return '{"used_seconds": 3600}'
+            return None
+
+    class FakeStore:
+        def ls(self, prefix):
+            return []
+
+        def objects(self, prefix):
+            return []
+
+    lst = Listener(str(cfg))
+    lst.gc = FakeGc()
+    lst.store = FakeStore()
+    out = lst.status()
+    assert "train VM: RUNNING" in out
+    assert "eval VM: TERMINATED" in out

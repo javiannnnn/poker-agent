@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 
 from poker_agent.cloud_run import read_env
+from poker_agent.eval_chart import render_eval_chart
 from poker_agent.evals import MAX_ATTEMPTS, Store, battery, final_due, pending, previous
 from poker_agent.notify import Telegram
 from poker_agent.slumbot_eval import SlumbotRun, active
@@ -31,9 +32,9 @@ def snapshot_of(run_name: str) -> str:
 
 class CloudEval:
     def __init__(self, store, run: str, data: Path, abs_name: str, betting: str, send, play,
-                 play_slumbot=None, sleep=time.sleep):
+                 play_slumbot=None, sleep=time.sleep, send_photo=None):
         self.store, self.run, self.data, self.send, self.play = store, run, Path(data), send, play
-        self.play_slumbot, self.sleep = play_slumbot, sleep
+        self.play_slumbot, self.sleep, self.send_photo = play_slumbot, sleep, send_photo
         self.abs_dir, self.betting = self.data / "abstraction" / abs_name, betting
         self.small = f"blueprint:{self.data}/blueprints/small-v1@{self.data}/abstraction/small@small"
 
@@ -88,8 +89,18 @@ class CloudEval:
             lines.append(f"seed {m.seed}: {short}")
             self.store.write(f"evals/{name}/log.txt", "\n".join(lines) + "\n")
             self.send(f"[eval] {name} ({i}/{len(matches)})\nseed {m.seed}: {short}")
-        self.store.write(f"evals/{name}/results.txt", "\n".join(lines) + "\n")
-        self.send(f"[eval] {name} finished\n" + "\n".join(lines))
+        body = "\n".join(lines) + "\n"
+        self.store.write(f"evals/{name}/results.txt", body)
+        sent_chart = False
+        if self.send_photo:
+            try:
+                sent_chart = bool(self.send_photo(render_eval_chart(name, body),
+                                                  caption=f"[eval] {name} finished",
+                                                  filename=f"eval_{name}.png"))
+            except Exception:  # noqa: BLE001 - fall back to text
+                sent_chart = False
+        if not sent_chart:
+            self.send(f"[eval] {name} finished\n" + "\n".join(lines))
 
     def evals_waiting(self, skipped: set[str] = frozenset()) -> list[str]:
         if final_due(self.store, self.run) and not self.store.exists(f"snapshots/{self.run}-final/checkpoint.bin"):
@@ -116,7 +127,8 @@ class CloudEval:
             self.fetch(name)
             SlumbotRun(self.store, name, self.data / "slumbot" / f"{name}.jsonl",
                        lambda log, hands: self.play_slumbot(self.bot_env(name), log, hands),
-                       self.send, self.sleep, lambda: bool(self.evals_waiting(skipped))).run()
+                       self.send, self.sleep, lambda: bool(self.evals_waiting(skipped)),
+                       send_photo=self.send_photo).run()
 
     def bot_env(self, name: str) -> dict[str, str]:
         return {"PK_BLUEPRINT_DIR": str(self.data / "blueprints" / snapshot_of(name)),
@@ -146,7 +158,7 @@ def main() -> None:
     e = read_env(args.config)
     tg = Telegram.from_config(args.config)
     job = CloudEval(Store(e["PROJECT"], e["BUCKET"]), e["RUN"], args.data, e["ABS"], e["BETTING"],
-                    tg.send, play_match, play_slumbot)
+                    tg.send, play_match, play_slumbot, send_photo=tg.send_photo)
     try:
         n = job.run_all()
     except Exception as ex:  # noqa: BLE001 - report, then let the VM power off

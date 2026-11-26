@@ -14,6 +14,7 @@ COMMANDS = {
     "status": "training progress and evaluation state",
     "eval": "snapshot the live checkpoint and evaluate it; /eval <name> re-runs a snapshot",
     "slumbot": "play a snapshot vs Slumbot (/slumbot [name[-search]] [hands], default 20000; -search adds river re-solving)",
+    "slumboteval": "snapshot live checkpoint and run 20k-hand Slumbot eval (/slumboteval [hands] [blueprint])",
     "help": "list commands",
 }
 HELP = "\n".join(f"/{c} - {d}" for c, d in COMMANDS.items())
@@ -23,9 +24,9 @@ NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 class Commands:
     """Pure dispatcher: maps one message to a reply, enqueueing eval requests through `request`."""
 
-    def __init__(self, owner_chat: str, status, request, snapshots, slumbot=None):
+    def __init__(self, owner_chat: str, status, request, snapshots, slumbot=None, slumbot_eval=None):
         self.owner, self.status, self.request, self.snapshots = str(owner_chat), status, request, snapshots
-        self.slumbot = slumbot
+        self.slumbot, self.slumbot_eval = slumbot, slumbot_eval
 
     def handle(self, update: dict) -> str | None:
         msg = update.get("message") or {}
@@ -41,7 +42,25 @@ class Commands:
             return self._eval(args[0] if args else "now")
         if cmd == "slumbot" and self.slumbot:
             return self._slumbot(args)
+        if cmd == "slumboteval" and self.slumbot_eval:
+            return self._slumbot_eval(args)
         return HELP
+
+    def _slumbot_eval(self, args: list[str]) -> str:
+        hands, search = 20_000, True
+        for a in args:
+            low = a.lower()
+            if a.isdigit():
+                hands = int(a)
+            elif low in ("blueprint", "nosearch", "no-search"):
+                search = False
+            elif low == "search":
+                search = True
+            else:
+                return f"bad argument: {a!r} (usage: /slumboteval [hands] [blueprint])"
+        if not 100 <= hands <= 1_000_000:
+            return "hands must be between 100 and 1,000,000"
+        return self.slumbot_eval(hands, search)
 
     def _slumbot(self, args: list[str]) -> str:
         name, hands = None, 20_000

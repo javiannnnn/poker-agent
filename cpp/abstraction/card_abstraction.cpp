@@ -49,7 +49,17 @@ bool all_finite(const float* f, int dim) {
 std::vector<uint16_t> read_u16(const fs::path& p, uint64_t n) {
   if (!fs::exists(p) || fs::file_size(p) != n * 2)
     throw std::runtime_error(p.string() + ": missing or wrong size");
-  std::vector<uint16_t> v(n);
+  std::vector<uint16_t> v;
+  v.reserve(n);
+#ifdef __linux__
+  if (n * sizeof(uint16_t) >= (2u << 20)) {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(v.data());
+    const uintptr_t aligned = addr & ~uintptr_t{4095};
+    const size_t len = (addr - aligned) + n * sizeof(uint16_t);
+    madvise(reinterpret_cast<void*>(aligned), len, MADV_HUGEPAGE);
+  }
+#endif
+  v.resize(n);
   std::ifstream f(p, std::ios::binary);
   f.read(reinterpret_cast<char*>(v.data()), static_cast<std::streamsize>(n * 2));
   if (!f) throw std::runtime_error("failed to read " + p.string());
@@ -211,10 +221,6 @@ CardAbstraction CardAbstraction::load(const fs::path& dir) {
     if (max_id + 1 != ca.k_[s])
       throw std::runtime_error(std::string(kBucketFile[s]) + ": bucket ids do not match meta k");
   }
-#ifdef __linux__
-  if (!ca.buckets_[3].empty())
-    madvise(ca.buckets_[3].data(), ca.buckets_[3].size() * sizeof(uint16_t), MADV_HUGEPAGE);
-#endif
   for (int a = 0; a < kNumCards; ++a)
     for (int b = 0; b < kNumCards; ++b) {
       if (a == b) continue;

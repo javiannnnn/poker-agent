@@ -28,13 +28,17 @@ inline uint64_t fast_ullround(double x) {
 }
 
 template <typename T>
-void advise_hugepage(std::vector<T>& v) {
+void reserve_and_advise_hugepage(std::vector<T>& v, size_t n) {
+  v.reserve(n);
 #ifdef __linux__
-  if (v.size() * sizeof(T) >= (2u << 20))
-    madvise(v.data(), v.size() * sizeof(T), MADV_HUGEPAGE);
-#else
-  (void)v;
+  if (n * sizeof(T) >= (2u << 20)) {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(v.data());
+    const uintptr_t aligned = addr & ~uintptr_t{4095};
+    const size_t len = (addr - aligned) + n * sizeof(T);
+    madvise(reinterpret_cast<void*>(aligned), len, MADV_HUGEPAGE);
+  }
 #endif
+  v.assign(n, T{});
 }
 
 }  // namespace
@@ -89,12 +93,9 @@ MccfrTrainer::MccfrTrainer(const BettingTree& tree, const Dealer& dealer, MccfrC
   lo_count_ = off - hi_count_;
   total_ia_ = off;
 
-  hi_regrets_.assign(hi_count_, 0);
-  lo_regrets_.assign(lo_count_, 0);
-  strategy_sums_.assign(total_ia_, 0);
-  advise_hugepage(hi_regrets_);
-  advise_hugepage(lo_regrets_);
-  advise_hugepage(strategy_sums_);
+  reserve_and_advise_hugepage(hi_regrets_, hi_count_);
+  reserve_and_advise_hugepage(lo_regrets_, lo_count_);
+  reserve_and_advise_hugepage(strategy_sums_, total_ia_);
 
   std::seed_seq seq{cfg_.seed};
   std::vector<uint64_t> seeds(cfg_.threads);
@@ -312,22 +313,22 @@ std::vector<float> MccfrTrainer::average_strategy(uint32_t node, uint16_t bucket
 }
 
 template <bool MultiThreaded, bool BufferRegrets, bool Lazy>
-double MccfrTrainer::traverse(uint32_t n, const Pass& pass, const void* deal_ptr, DealPtrs& ptrs,
-                              FastRng& rng, PreflopLocalBuf* pre_buf, PendingRegret* pending,
-                              int& n_pending) {
+float MccfrTrainer::traverse(uint32_t n, const Pass& pass, const void* deal_ptr, DealPtrs& ptrs,
+                             FastRng& rng, PreflopLocalBuf* pre_buf, PendingRegret* pending,
+                             int& n_pending) {
   const int traverser = pass.traverser;
   const TrainNode& tn = nodes_[n];
   if (tn.player == -1) {
     const int opp = 1 - traverser;
     if (tn.flags & 1u) {
       const int folder = (tn.flags & 2u) ? 1 : 0;
-      return folder == traverser ? -tn.contrib[traverser] : tn.contrib[opp];
+      return static_cast<float>(folder == traverser ? -tn.contrib[traverser] : tn.contrib[opp]);
     }
     const int8_t sd = Lazy ? static_cast<const LazyDeal*>(deal_ptr)->get_showdown()
                            : static_cast<const Deal*>(deal_ptr)->showdown;
-    if (sd == 0) return 0.0;
+    if (sd == 0) return 0.0f;
     const bool win = (sd == 1) == (traverser == 0);
-    return win ? tn.contrib[opp] : -tn.contrib[traverser];
+    return static_cast<float>(win ? tn.contrib[opp] : -tn.contrib[traverser]);
   }
 
   const int p = tn.player;
@@ -344,34 +345,34 @@ double MccfrTrainer::traverse(uint32_t n, const Pass& pass, const void* deal_ptr
   const bool is_hi = (s <= 1);
 
   int64_t r_raw[kMaxActions];
-  double w[kMaxActions];
-  double sum = 0.0;
+  int64_t pos[kMaxActions];
+  int64_t pos_sum = 0;
   for (int a = 0; a < na; ++a) {
     const int64_t r = load_regret_raw<MultiThreaded>(base + a, is_hi, pre_buf);
     r_raw[a] = r;
-    const double pos = r > 0 ? static_cast<double>(r) : 0.0;
-    w[a] = pos;
-    sum += pos;
+    const int64_t pr = r > 0 ? r : 0;
+    pos[a] = pr;
+    pos_sum += pr;
   }
 
   if (p == traverser) {
-    double util[kMaxActions];
+    float util[kMaxActions];
     bool explored[kMaxActions];
-    double node_util = 0.0;
+    float node_util = 0.0f;
     const int64_t scale = is_hi ? kHiRegretScale : kLoRegretScale;
     const int64_t prune_thresh = static_cast<int64_t>(cfg_.prune_threshold * static_cast<float>(scale));
-    const double inv_sum = sum > 0.0 ? 1.0 / sum : 1.0 / static_cast<double>(na);
+    const float inv_sum = pos_sum > 0 ? 1.0f / static_cast<float>(pos_sum) : 1.0f / static_cast<float>(na);
 
     for (int a = 0; a < na; ++a) {
-      const double prob = sum > 0.0 ? w[a] * inv_sum : inv_sum;
+      const float prob = pos_sum > 0 ? static_cast<float>(pos[a]) * inv_sum : inv_sum;
       const bool is_nt = (tn.non_terminal_mask & (1u << a)) != 0;
-      if (pass.prune && prob == 0.0 && is_nt && r_raw[a] < prune_thresh) {
+      if (pass.prune && prob == 0.0f && is_nt && r_raw[a] < prune_thresh) {
         explored[a] = false;
         continue;
       }
       explored[a] = true;
       if (a == 0 && (tn.flags & 4u)) {
-        util[0] = -tn.contrib[traverser];
+        util[0] = static_cast<float>(-tn.contrib[traverser]);
       } else {
         util[a] = traverse<MultiThreaded, BufferRegrets, Lazy>(
             tn.first_child + a, pass, deal_ptr, ptrs, rng, pre_buf, pending, n_pending);
@@ -381,7 +382,7 @@ double MccfrTrainer::traverse(uint32_t n, const Pass& pass, const void* deal_ptr
 
     for (int a = 0; a < na; ++a) {
       if (!explored[a]) continue;
-      const double diff = util[a] - node_util;
+      const double diff = static_cast<double>(util[a]) - static_cast<double>(node_util);
       const int64_t delta = fast_llround(diff * static_cast<double>(scale));
       if (delta == 0) continue;
       if (!is_hi && ((delta < 0 && r_raw[a] <= kLoRegretFloor) ||
@@ -405,17 +406,19 @@ double MccfrTrainer::traverse(uint32_t n, const Pass& pass, const void* deal_ptr
   if (pass.strategy_weight > 0.0) {
     const double sw = pass.strategy_weight * kSumScale;
     const bool is_pre = (s == 0);
-    if (sum > 0.0) {
-      const double inv = 1.0 / sum;
+    if (pos_sum > 0) {
+      const double sum_d = static_cast<double>(pos_sum);
+      const double inv = 1.0 / sum_d;
       for (int a = 0; a < na; ++a) {
-        if (w[a] > 0.0) {
-          const uint64_t d = fast_ullround(w[a] * inv * sw);
+        if (pos[a] > 0) {
+          const uint64_t d = fast_ullround(static_cast<double>(pos[a]) * inv * sw);
           add_sum_raw<MultiThreaded>(base + a, d, is_pre, pre_buf);
         }
       }
-      double r = rng.uniform_f64() * sum;
+      int64_t r = static_cast<int64_t>(rng.uniform_f64() * sum_d);
+      if (r >= pos_sum) r = pos_sum - 1;
       for (int a = 0; a < na; ++a) {
-        if ((r -= w[a]) < 0.0) {
+        if ((r -= pos[a]) < 0) {
           pick = a;
           break;
         }
@@ -427,10 +430,11 @@ double MccfrTrainer::traverse(uint32_t n, const Pass& pass, const void* deal_ptr
     }
   } else {
     // 87.5% of iterations (with strategy_every=8): sample without normalizing!
-    if (sum > 0.0) {
-      double r = rng.uniform_f64() * sum;
+    if (pos_sum > 0) {
+      int64_t r = static_cast<int64_t>(rng.uniform_f64() * static_cast<double>(pos_sum));
+      if (r >= pos_sum) r = pos_sum - 1;
       for (int a = 0; a < na; ++a) {
-        if ((r -= w[a]) < 0.0) {
+        if ((r -= pos[a]) < 0) {
           pick = a;
           break;
         }
@@ -469,7 +473,37 @@ void MccfrTrainer::worker_body(int tid) {
         const uint64_t b1 = std::min(b0 + kBatchSize, end);
 
         if (fast_ca_) {
-          for (uint64_t i = b0; i < b1; ++i) {
+          PendingRegret pending[kMaxPending];
+          uint64_t i = b0;
+          for (; i + 1 < b1; i += 2) {
+            Card cards[9];
+            HunlDealer::deal_cards_fast(rng, cards);
+            LazyDeal deal;
+            deal.init(fast_ca_, cards);
+            DealPtrs ptrs;
+            for (int pp = 0; pp < 2; ++pp)
+              for (int ss = 0; ss < 4; ++ss) ptrs.base[pp][ss] = SIZE_MAX;
+            const bool prune0 = (i >= cfg_.prune_after) && (rng.uniform_f64() < cfg_.prune_prob);
+            const bool prune1 = (i + 1 >= cfg_.prune_after) && (rng.uniform_f64() < cfg_.prune_prob);
+            double sw0 = 1.0, sw1 = 1.0;
+            if (cfg_.strategy_every > 1) {
+              sw0 = (((i >> 1) % cfg_.strategy_every) == 0) ? static_cast<double>(cfg_.strategy_every) : 0.0;
+              sw1 = ((((i + 1) >> 1) % cfg_.strategy_every) == 0) ? static_cast<double>(cfg_.strategy_every) : 0.0;
+            }
+            int n_pending = 0;
+            traverse<true, true, true>(tree_.root(), {static_cast<int>(i & 1u), prune0, sw0},
+                                       &deal, ptrs, rng, pre_buf, pending, n_pending);
+            int unused = 0;
+            traverse<true, false, true>(tree_.root(), {static_cast<int>((i + 1) & 1u), prune1, sw1},
+                                        &deal, ptrs, rng, pre_buf, nullptr, unused);
+            for (int k = 0; k < n_pending; ++k)
+              add_regret_raw<true>(pending[k].idx, pending[k].delta, pending[k].is_hi, pre_buf);
+            if (pre_buf && (since_flush += 2) >= 256) {
+              flush_preflop<true>(*pre_buf);
+              since_flush = 0;
+            }
+          }
+          for (; i < b1; ++i) {
             Card cards[9];
             HunlDealer::deal_cards_fast(rng, cards);
             LazyDeal deal;
@@ -507,22 +541,43 @@ void MccfrTrainer::worker_body(int tid) {
       }
       if (pre_buf) flush_preflop<true>(*pre_buf);
     } else if (kind == 2) {
-      // Parallel linear discount sweep across all threads.
-      const double d = discount_factor_;
+      // Parallel DCFR discount sweep across all threads.
+      const double pos_d = discount_pos_;
+      const double neg_d = discount_neg_;
+      const double sum_d = discount_sum_;
+      const bool has_prune = (cfg_.prune_after != UINT64_MAX);
+      const int64_t hi_thresh =
+          has_prune ? static_cast<int64_t>(static_cast<double>(cfg_.prune_threshold) * kHiRegretScale)
+                    : std::numeric_limits<int64_t>::min();
+      const int64_t lo_thresh =
+          has_prune ? static_cast<int64_t>(static_cast<double>(cfg_.prune_threshold) * kLoRegretScale)
+                    : std::numeric_limits<int64_t>::min();
       const size_t nt = static_cast<size_t>(cfg_.threads);
       const size_t t = static_cast<size_t>(tid);
 
       const size_t h0 = (hi_count_ * t) / nt, h1 = (hi_count_ * (t + 1)) / nt;
-      for (size_t i = h0; i < h1; ++i)
-        hi_regrets_[i] = fast_llround(static_cast<double>(hi_regrets_[i]) * d);
+      for (size_t i = h0; i < h1; ++i) {
+        const int64_t x = hi_regrets_[i];
+        if (x >= 0) {
+          hi_regrets_[i] = fast_llround(static_cast<double>(x) * pos_d);
+        } else if (x >= hi_thresh) {
+          hi_regrets_[i] = fast_llround(static_cast<double>(x) * neg_d);
+        }
+      }
 
       const size_t l0 = (lo_count_ * t) / nt, l1 = (lo_count_ * (t + 1)) / nt;
-      for (size_t i = l0; i < l1; ++i)
-        lo_regrets_[i] = static_cast<int32_t>(fast_llround(static_cast<double>(lo_regrets_[i]) * d));
+      for (size_t i = l0; i < l1; ++i) {
+        const int32_t x = lo_regrets_[i];
+        if (x >= 0) {
+          lo_regrets_[i] = static_cast<int32_t>(fast_llround(static_cast<double>(x) * pos_d));
+        } else if (x >= lo_thresh) {
+          lo_regrets_[i] = static_cast<int32_t>(fast_llround(static_cast<double>(x) * neg_d));
+        }
+      }
 
       const size_t s0 = (total_ia_ * t) / nt, s1 = (total_ia_ * (t + 1)) / nt;
       for (size_t i = s0; i < s1; ++i)
-        strategy_sums_[i] = fast_ullround(static_cast<double>(strategy_sums_[i]) * d);
+        strategy_sums_[i] = fast_ullround(static_cast<double>(strategy_sums_[i]) * sum_d);
     }
 
     {
@@ -624,13 +679,33 @@ void MccfrTrainer::run_chunk(uint64_t count) {
 }
 
 void MccfrTrainer::discount() {
-  const double d = static_cast<double>(discounts_ + 1) / (discounts_ + 2);
+  const double t = static_cast<double>(discounts_ + 1);
+  const double ta = std::pow(t, cfg_.dcfr_alpha);
+  const double tb = std::pow(t, cfg_.dcfr_beta);
+  const double pos_d = ta / (ta + 1.0);
+  const double neg_d = tb / (tb + 1.0);
+  const double sum_d = std::pow(t / (t + 1.0), cfg_.dcfr_gamma);
   if (cfg_.threads == 1) {
-    for (int64_t& x : hi_regrets_) x = static_cast<int64_t>(std::llround(static_cast<double>(x) * d));
-    for (int32_t& x : lo_regrets_) x = static_cast<int32_t>(std::llround(static_cast<double>(x) * d));
-    for (uint64_t& x : strategy_sums_) x = static_cast<uint64_t>(std::llround(static_cast<double>(x) * d));
+    const bool has_prune = (cfg_.prune_after != UINT64_MAX);
+    const int64_t hi_thresh =
+        has_prune ? static_cast<int64_t>(static_cast<double>(cfg_.prune_threshold) * kHiRegretScale)
+                  : std::numeric_limits<int64_t>::min();
+    const int64_t lo_thresh =
+        has_prune ? static_cast<int64_t>(static_cast<double>(cfg_.prune_threshold) * kLoRegretScale)
+                  : std::numeric_limits<int64_t>::min();
+    for (int64_t& x : hi_regrets_) {
+      if (x >= 0) x = fast_llround(static_cast<double>(x) * pos_d);
+      else if (x >= hi_thresh) x = fast_llround(static_cast<double>(x) * neg_d);
+    }
+    for (int32_t& x : lo_regrets_) {
+      if (x >= 0) x = static_cast<int32_t>(fast_llround(static_cast<double>(x) * pos_d));
+      else if (x >= lo_thresh) x = static_cast<int32_t>(fast_llround(static_cast<double>(x) * neg_d));
+    }
+    for (uint64_t& x : strategy_sums_) x = fast_ullround(static_cast<double>(x) * sum_d);
   } else {
-    discount_factor_ = d;
+    discount_pos_ = pos_d;
+    discount_neg_ = neg_d;
+    discount_sum_ = sum_d;
     {
       std::lock_guard<std::mutex> lk(pool_mu_);
       active_workers_ = cfg_.threads;

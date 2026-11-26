@@ -19,8 +19,13 @@ namespace pk {
 struct MccfrConfig {
   uint64_t seed = 1;
   int threads = 1;
-  uint64_t discount_every = 1'000'000;  // 0 disables linear discounting
+  uint64_t discount_every = 1'000'000;  // 0 disables discounting
   uint64_t discount_until = 50'000'000;
+  // DCFR exponents: positive regrets * t^alpha/(t^alpha+1),
+  // negative regrets * t^beta/(t^beta+1), strategy sums * (t/(t+1))^gamma.
+  double dcfr_alpha = 1.5;
+  double dcfr_beta = 0.5;
+  double dcfr_gamma = 2.0;
   // Regret-based pruning (Brown & Sandholm): from iteration prune_after, a fraction prune_prob
   // of iterations skip the traverser's actions whose regret is below prune_threshold and that
   // regret matching plays with probability 0. Terminal children are never skipped.
@@ -143,8 +148,8 @@ class MccfrTrainer {
   };
 
   template <bool MultiThreaded, bool BufferRegrets, bool Lazy>
-  double traverse(uint32_t n, const Pass& pass, const void* deal_ptr, DealPtrs& ptrs,
-                  FastRng& rng, PreflopLocalBuf* pre_buf, PendingRegret* pending, int& n_pending);
+  float traverse(uint32_t n, const Pass& pass, const void* deal_ptr, DealPtrs& ptrs,
+                 FastRng& rng, PreflopLocalBuf* pre_buf, PendingRegret* pending, int& n_pending);
 
   template <bool MultiThreaded>
   void flush_preflop(PreflopLocalBuf& buf);
@@ -198,7 +203,9 @@ class MccfrTrainer {
   uint64_t job_gen_ = 0;
   int job_kind_ = 0;  // 0 = none, 1 = train, 2 = discount, 3 = shutdown
   uint64_t chunk_start_ = 0, chunk_end_ = 0;
-  double discount_factor_ = 1.0;
+  double discount_pos_ = 1.0;
+  double discount_neg_ = 1.0;
+  double discount_sum_ = 1.0;
   std::atomic<uint64_t> next_iter_{0};
   int active_workers_ = 0;
 };

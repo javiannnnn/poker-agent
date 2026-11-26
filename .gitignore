@@ -7,3 +7,4 @@ logs/
 build/
 .superpowers/
 infra/config.env
+infra/config_*.env

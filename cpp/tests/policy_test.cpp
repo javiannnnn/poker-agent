@@ -205,3 +205,51 @@ TEST(Policy, RangeProbsMatchActionProbsForEveryCombo) {
   }
   EXPECT_GT(compared, 10000);
 }
+
+TEST(Policy, PurificationZerosSubThresholdAndMatchesRangeProbs) {
+  BlueprintPolicy bp =
+      BlueprintPolicy::load(fixture().bp_dir, fixture().abs_dir, BettingAbstraction::preset("tiny"));
+  EXPECT_FLOAT_EQ(bp.purify_threshold(), 0.01f);
+  bp.set_purify_threshold(0.45f);
+  HandState st;
+  const auto hole = parse_cards("AsAh");
+  const auto probs = bp.action_probs(st, hole.data(), nullptr);
+  double sum = 0.0;
+  bool saw_zero = false;
+  for (const auto& [a, p] : probs) {
+    if (p == 0.0f) saw_zero = true;
+    else EXPECT_GE(p, 0.45f);
+    sum += p;
+    const auto rp = bp.range_probs(st, nullptr, a);
+    // Find AsAh combo index
+    for (int k = 0; k < kNumCombos; ++k) {
+      const Combo& c = combos()[k];
+      if ((c.c[0] == hole[0] && c.c[1] == hole[1]) || (c.c[0] == hole[1] && c.c[1] == hole[0])) {
+        EXPECT_NEAR(rp[k], p, 1e-6);
+      }
+    }
+  }
+  EXPECT_NEAR(sum, 1.0, 1e-5);
+  EXPECT_TRUE(saw_zero);
+
+  // If threshold exceeds every action probability, nothing is zeroed out.
+  bp.set_purify_threshold(0.99f);
+  const auto unzeroed = bp.action_probs(st, hole.data(), nullptr);
+  double u_sum = 0.0;
+  for (const auto& [_, p] : unzeroed) u_sum += p;
+  EXPECT_NEAR(u_sum, 1.0, 1e-5);
+}
+
+TEST(Policy, TranslatedRangeProbsBlendsOffTreeBets) {
+  // Root in tiny preset offers check/call (c) and 1x pot bet (b300) and all-in (b20000).
+  // An off-tree bet like b500 sits strictly between b300 and b20000.
+  const HandState st;
+  const Action off_tree{Action::Bet, 500};
+  const auto exact = policy().range_probs(st, nullptr, off_tree);
+  const auto blended = policy().translated_range_probs(st, nullptr, off_tree);
+  double exact_sum = 0.0, blended_sum = 0.0;
+  for (float x : exact) exact_sum += x;
+  for (float x : blended) blended_sum += x;
+  EXPECT_EQ(exact_sum, 0.0);
+  EXPECT_GT(blended_sum, 0.0);
+}

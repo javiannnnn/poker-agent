@@ -9,7 +9,7 @@ TRAIN_FLAGS="$(md pk-train-flags || true)"
 STATE=/var/lib/pk
 mkdir -p "$STATE" /etc/pk /data
 if [ ! -f "$STATE/deps" ]; then
-  apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -yq build-essential cmake ninja-build python3-dev
+  apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -yq build-essential cmake ninja-build python3-dev numactl
   command -v gcloud >/dev/null || snap install google-cloud-cli --classic
   touch "$STATE/deps"
 fi
@@ -39,8 +39,10 @@ if [ ! -f "$OUT/ledger.json" ]; then  # fresh disk: recover the run from GCS if 
     gcloud storage cp "gs://$BUCKET/runs/$RUN/$f" "$OUT/" 2>/dev/null || true
   done
 fi
+NUMA_PREFIX=""
+command -v numactl >/dev/null && NUMA_PREFIX="numactl --interleave=all "
 cat > /etc/pk/run.env <<EOV
-TRAIN_CMD="$SRC/build/pk_train --name $RUN --abstraction $ABSD --betting $BETTING --threads $THREADS --checkpoint-minutes 15 --out $OUT $TRAIN_FLAGS"
+TRAIN_CMD="${NUMA_PREFIX}$SRC/build/pk_train --name $RUN --abstraction $ABSD --betting $BETTING --threads $THREADS --checkpoint-minutes 15 --out $OUT $TRAIN_FLAGS"
 OUT_DIR=$OUT
 GCS_PREFIX=gs://$BUCKET/runs/$RUN
 MAX_HOURS=$MAX_HOURS

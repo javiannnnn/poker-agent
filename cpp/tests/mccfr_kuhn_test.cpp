@@ -3,6 +3,9 @@
 #include <cmath>
 #include <limits>
 
+#include "abstraction/card_abstraction.h"
+#include "cfr/dealer.h"
+#include "fake_abstraction.h"
 #include "kuhn.h"
 
 using namespace pk;
@@ -231,4 +234,58 @@ TEST(MccfrKuhn, DefaultsKeepExactOldBehaviour) {
   MccfrTrainer tr(t, d, c);
   tr.run(200000);
   EXPECT_LT(kuhn::exploitability(t, tr), 0.01);
+}
+
+TEST(MccfrKuhn, DcfrConvergesSingleAndMultiThreaded) {
+  BettingTree t = kuhn::build_tree();
+  kuhn::Dealer d;
+  for (int threads : {1, 4}) {
+    MccfrConfig c = kuhn_config(threads);
+    c.dcfr_alpha = 1.5;
+    c.dcfr_beta = 0.5;
+    c.dcfr_gamma = 2.0;
+    MccfrTrainer tr(t, d, c);
+    tr.run(200000);
+    EXPECT_LT(kuhn::exploitability(t, tr), 0.01) << "threads=" << threads;
+    EXPECT_NEAR(kuhn::value_p0(t, tr), -1.0 / 18.0, 0.01) << "threads=" << threads;
+  }
+}
+
+TEST(MccfrKuhn, PrunedNegativeRegretsStayFrozenThroughDcfr) {
+  BettingTree t = kuhn::build_tree();
+  kuhn::Dealer d;
+  MccfrConfig c = kuhn_config(1);
+  c.discount_every = 100;
+  c.discount_until = 1000;
+  c.prune_after = 0;
+  c.prune_threshold = -1e5f;
+  c.prune_prob = 1.0;
+  MccfrTrainer tr(t, d, c);
+  const size_t i = tr.infoset_index(0, 0);
+  tr.set_regret_chips(i, 10.0);
+  tr.set_regret_chips(i + 1, -1e6);
+  tr.run(200);
+  EXPECT_EQ(tr.get_regret_chips(i + 1), -1e6);
+}
+
+TEST(MccfrKuhn, PairedMtTraversalRunsCleanlyOnHunl) {
+  const auto abs_dir = test_support::fake_abstraction("pk_fake_abs_mt_paired", {169, 2, 2, 2});
+  CardAbstraction ca = CardAbstraction::load(abs_dir);
+  HunlDealer dealer = HunlDealer::from_abstraction(ca);
+  BettingTree tree = BettingTree::build(BettingAbstraction::preset("tiny"));
+  MccfrConfig c;
+  c.seed = 7;
+  c.threads = 4;
+  c.discount_every = 5000;
+  c.discount_until = 20000;
+  c.prune_after = 2000;
+  c.prune_threshold = -1000.0f;
+  c.strategy_every = 8;
+  MccfrTrainer tr(tree, dealer, c);
+  tr.run(20000);
+  EXPECT_EQ(tr.iteration(), 20000u);
+  EXPECT_EQ(tr.count_nonfinite(), 0u);
+  double total_sum = 0.0;
+  for (size_t i = 0; i < tr.num_infoset_actions(); ++i) total_sum += tr.get_strategy_sum(i);
+  EXPECT_GT(total_sum, 0.0);
 }

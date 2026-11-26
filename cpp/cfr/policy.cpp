@@ -62,6 +62,22 @@ Action passive(const HandState& st) {
   return st.legal().check ? Action{Action::Check} : Action{Action::Call};
 }
 
+void purify_probs(float* probs, int n, float threshold) {
+  if (threshold <= 0.0f || n <= 0) return;
+  float max_p = 0.0f;
+  for (int i = 0; i < n; ++i) max_p = std::max(max_p, probs[i]);
+  if (max_p < threshold) return;
+  float sum = 0.0f;
+  for (int i = 0; i < n; ++i) {
+    if (probs[i] < threshold) probs[i] = 0.0f;
+    else sum += probs[i];
+  }
+  if (sum > 0.0f) {
+    const float inv = 1.0f / sum;
+    for (int i = 0; i < n; ++i) probs[i] *= inv;
+  }
+}
+
 }  // namespace
 
 double translate_low_prob(double A, double B, double x) {
@@ -185,10 +201,20 @@ std::vector<std::pair<Action, float>> BlueprintPolicy::action_probs(const HandSt
     slot.second += strat[i];
   }
   std::vector<std::pair<Action, float>> out;
+  std::vector<float> probs;
+  out.reserve(merged.size());
+  probs.reserve(merged.size());
   float total = 0;
-  for (auto& [_, v] : merged) out.push_back(v), total += v.second;
+  for (auto& [_, v] : merged) {
+    out.push_back(v);
+    probs.push_back(v.second);
+    total += v.second;
+  }
   if (total <= 0) return fallback;
-  for (auto& [_, p] : out) p /= total;
+  const float inv = 1.0f / total;
+  for (float& p : probs) p *= inv;
+  purify_probs(probs.data(), static_cast<int>(probs.size()), purify_threshold_);
+  for (size_t i = 0; i < out.size(); ++i) out[i].second = probs[i];
   return out;
 }
 
@@ -204,23 +230,124 @@ std::vector<float> BlueprintPolicy::range_probs(const HandState& real, const Car
   const std::string want = a.str();
   std::vector<float> out(kNumCombos, 0.0f);
   const bool fallback = node.player == -1 || node.street != real.street();
-  const std::vector<Action> mapped = fallback ? std::vector<Action>{} : impl_->real_actions(n, ts, real);
-  std::vector<int> hits;  // tree children that become `a` in the real game
-  for (int i = 0; i < static_cast<int>(mapped.size()); ++i)
-    if (mapped[i].str() == want) hits.push_back(i);
   const bool passive_wanted = passive(real).str() == want;
+  if (fallback) {
+    if (!passive_wanted) return out;
+    for (int k = 0; k < kNumCombos; ++k) {
+      const Combo& c = combos()[k];
+      if (!(used & (card_bit(c.c[0]) | card_bit(c.c[1])))) out[k] = 1.0f;
+    }
+    return out;
+  }
+
+  const std::vector<Action> mapped = impl_->real_actions(n, ts, real);
+  std::map<std::string, int> group_id;
+  std::vector<int> action_group(node.num_actions);
+  for (int i = 0; i < node.num_actions; ++i) {
+    const std::string s = mapped[i].str();
+    auto [it, inserted] = group_id.emplace(s, static_cast<int>(group_id.size()));
+    action_group[i] = it->second;
+  }
+  const auto want_it = group_id.find(want);
+  if (want_it == group_id.end()) return out;
+  const int ng = static_cast<int>(group_id.size());
+  const int target_g = want_it->second;
+
+  std::vector<float> group_probs(ng);
   for (int k = 0; k < kNumCombos; ++k) {
     const Combo& c = combos()[k];
     if (used & (card_bit(c.c[0]) | card_bit(c.c[1]))) continue;
-    if (fallback) {
-      out[k] = passive_wanted ? 1.0f : 0.0f;
-      continue;
-    }
     const auto strat = impl_->trainer.average_strategy(n, impl_->ca.bucket(node.street, c.c, board));
-    float total = 0, hit = 0;
-    for (int i = 0; i < node.num_actions; ++i) total += strat[i];
-    for (int i : hits) hit += strat[i];
-    out[k] = total > 0 ? hit / total : (passive_wanted ? 1.0f : 0.0f);
+    std::fill(group_probs.begin(), group_probs.end(), 0.0f);
+    float total = 0.0f;
+    for (int i = 0; i < node.num_actions; ++i) {
+      group_probs[action_group[i]] += strat[i];
+      total += strat[i];
+    }
+    if (total > 0.0f) {
+      const float inv = 1.0f / total;
+      for (int g = 0; g < ng; ++g) group_probs[g] *= inv;
+      purify_probs(group_probs.data(), ng, purify_threshold_);
+      out[k] = group_probs[target_g];
+    } else {
+      out[k] = passive_wanted ? 1.0f : 0.0f;
+    }
+  }
+  return out;
+}
+
+std::vector<float> BlueprintPolicy::translated_range_probs(const HandState& real, const Card* board,
+                                                           const Action& a) const {
+  if (real.is_terminal()) throw std::invalid_argument("hand is over");
+  static constexpr int kBoardLen[4] = {0, 3, 4, 5};
+  const int nb = kBoardLen[real.street()];
+  CardMask used = 0;
+  for (int i = 0; i < nb; ++i) used |= card_bit(board[i]);
+  const auto [n, ts] = impl_->locate(real);
+  const Node& node = impl_->tree.node(n);
+  const bool fallback = node.player == -1 || node.street != real.street();
+  if (fallback) return range_probs(real, board, a);
+
+  const std::vector<Action> mapped = impl_->real_actions(n, ts, real);
+  const std::string want = a.str();
+  for (int i = 0; i < node.num_actions; ++i) {
+    if (mapped[i].str() == want) return range_probs(real, board, a);
+  }
+  if (a.kind != Action::Bet) return std::vector<float>(kNumCombos, 0.0f);
+
+  int passive_i = -1, allin_i = -1;
+  std::vector<std::pair<double, int>> bets;
+  for (int i = 0; i < node.num_actions; ++i) {
+    const Action& t = impl_->tree.action(n, i);
+    if (t.kind == Action::Check || t.kind == Action::Call) {
+      passive_i = i;
+    } else if (t.kind == Action::Bet) {
+      bets.emplace_back(fraction_of(ts, t.to), i);
+      if (t.to == ts.legal().max_to) allin_i = i;
+    }
+  }
+
+  int ia = -1, ib = -1;
+  float wa = 0.0f, wb = 0.0f;
+  if (bets.empty()) {
+    if (passive_i < 0) return std::vector<float>(kNumCombos, 0.0f);
+    ia = passive_i;
+    wa = 1.0f;
+  } else if (a.to == real.legal().max_to && allin_i >= 0) {
+    ia = allin_i;
+    wa = 1.0f;
+  } else {
+    std::sort(bets.begin(), bets.end());
+    const double x = fraction_of(real, a.to);
+    if (x <= bets.front().first) {
+      ia = bets.front().second;
+      wa = 1.0f;
+    } else if (x >= bets.back().first) {
+      ia = bets.back().second;
+      wa = 1.0f;
+    } else {
+      for (size_t k = 0; k + 1 < bets.size(); ++k) {
+        const auto [A, idx_a] = bets[k];
+        const auto [B, idx_b] = bets[k + 1];
+        if (x >= A && x <= B) {
+          const double p = translate_low_prob(A, B, x);
+          ia = idx_a;
+          ib = idx_b;
+          wa = static_cast<float>(p);
+          wb = static_cast<float>(1.0 - p);
+          break;
+        }
+      }
+    }
+  }
+
+  std::vector<float> out(kNumCombos, 0.0f);
+  for (int k = 0; k < kNumCombos; ++k) {
+    const Combo& c = combos()[k];
+    if (used & (card_bit(c.c[0]) | card_bit(c.c[1]))) continue;
+    auto strat = impl_->trainer.average_strategy(n, impl_->ca.bucket(node.street, c.c, board));
+    purify_probs(strat.data(), node.num_actions, purify_threshold_);
+    out[k] = wa * strat[ia] + (ib >= 0 ? wb * strat[ib] : 0.0f);
   }
   return out;
 }
