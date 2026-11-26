@@ -21,7 +21,7 @@ g iam roles describe "$ROLE_ID" >/dev/null 2>&1 ||
 g projects add-iam-policy-binding "$PROJECT" --member="serviceAccount:$SA" \
   --role="projects/$PROJECT/roles/$ROLE_ID" --condition=None >/dev/null
 g storage buckets add-iam-policy-binding "gs://$BUCKET" --member="serviceAccount:$SA" \
-  --role=roles/storage.objectViewer >/dev/null
+  --role=roles/storage.objectUser >/dev/null
 # No public IP: Google APIs are reached through Private Google Access.
 g compute networks subnets update default --region="$REGION" --enable-private-ip-google-access
 g storage cp "$CONFIG" "gs://$BUCKET/watch/config.env"

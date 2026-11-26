@@ -110,3 +110,36 @@ def test_slumboteval_command_defaults_and_args():
     assert "bad argument" in cmds.handle(msg("/slumboteval bogus"))
     assert "between" in cmds.handle(msg("/slumboteval 50"))
     assert calls == [(20_000, True), (10_000, True), (5000, False)]
+
+
+def test_listener_status_includes_train_and_eval_vm(tmp_path):
+    from poker_agent.auto_eval import Listener
+
+    cfg = tmp_path / "config.env"
+    cfg.write_text(
+        "PROJECT=p\nZONE=us-central1-a\nINSTANCE=pk-train\nEVAL_INSTANCE=pk-eval\n"
+        "BUCKET=b\nRUN=r\nMAX_HOURS=10\nPRICE=0.70\n"
+    )
+
+    class FakeGc:
+        def status(self, instance, zone):
+            return {"pk-train": "RUNNING", "pk-eval": "TERMINATED"}.get(instance)
+
+        def cat(self, url):
+            if url.endswith("ledger.json"):
+                return '{"used_seconds": 3600}'
+            return None
+
+    class FakeStore:
+        def ls(self, prefix):
+            return []
+
+        def objects(self, prefix):
+            return []
+
+    lst = Listener(str(cfg))
+    lst.gc = FakeGc()
+    lst.store = FakeStore()
+    out = lst.status()
+    assert "train VM: RUNNING" in out
+    assert "eval VM: TERMINATED" in out

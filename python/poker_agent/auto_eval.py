@@ -84,6 +84,7 @@ class Listener:
     def status(self) -> str:
         cfg = cloud_watch.load_config(self.config)
         lines = [cloud_watch.progress_message(self.gc, cfg, "status"),
+                 f"train VM: {self.gc.status(cfg.instance, self.zone) or 'missing'}",
                  f"eval VM: {self.gc.status(self.eval_instance, self.zone) or 'missing'}"]
         todo = pending(self.store, self.run)
         if todo:
