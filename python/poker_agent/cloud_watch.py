@@ -15,12 +15,13 @@ import time
 from dataclasses import dataclass
 
 from poker_agent.cloud_run import read_env
-from poker_agent.evals import Store, final_due, pending
+from poker_agent.evals import Store, final_due, next_snapshot_name, pending
 from poker_agent.slumbot_eval import active
 from poker_agent.notify import Telegram
 
 CAP_SLACK_HOURS = 0.25
-PROGRESS_EVERY_HOURS = 6
+PROGRESS_EVERY_HOURS = 24
+DAILY_EVAL_HOURS = 24
 FINAL_RESULTS = ("done", "error", "stopped-at-cap")
 CHECKPOINT_RE = re.compile(r"\[checkpoint\] iteration (\d+), elapsed [\d.e+]+ s, ([\d.e+]+) it/s, nonfinite (\d+)")
 
@@ -95,8 +96,20 @@ def poll_eval(gc, store, cfg: WatchConfig) -> str:
     return "busy"
 
 
-def progress_message(gc, cfg: WatchConfig, result: str) -> str:
-    """Status line for Telegram: last checkpoint from train.log, budget used and spend."""
+def action_needed(result: str, ev: str, cfg: WatchConfig) -> str:
+    if result == "error":
+        return "Action needed: training errored; check train.log and restart."
+    if result == "done":
+        return "Action needed: training finished; run fetch_result.sh then teardown.sh."
+    if ev == "vm-failed":
+        return f"Action needed: pk-eval failed 3 boots; delete gs://{cfg.bucket}/evals/_vm/FAILED to retry."
+    if result == "capacity-retry":
+        return "Action needed: none unless capacity-retry persists (switch zone if needed)."
+    return "Action needed: none."
+
+
+def progress_message(gc, cfg: WatchConfig, result: str, ev: str = "idle") -> str:
+    """Status line for Telegram: last checkpoint from train.log, budget used, spend, and action items."""
     h = used_hours(gc, cfg)
     lines = [f"[{cfg.run}] {result}",
              f"{h:.1f}/{cfg.max_hours:g} h used, ~${h * cfg.price:.2f} spent"]
@@ -106,6 +119,7 @@ def progress_message(gc, cfg: WatchConfig, result: str) -> str:
         lines.append(f"checkpoint: iteration {int(it):,}, {float(rate) / 1e6:.2f}M it/s, nonfinite {nonfinite}")
     else:
         lines.append("no checkpoint in train.log yet")
+    lines.append(action_needed(result, ev, cfg))
     return "\n".join(lines)
 
 
@@ -167,6 +181,7 @@ def main() -> None:
     tg = Telegram.from_config(args.config)
     pinger = ProgressPinger(tg.send)
     store = Store(cfg.project, cfg.bucket)
+    last_daily_eval = time.monotonic()
     while True:
         try:
             result = poll_once(gc, cfg)
@@ -175,11 +190,21 @@ def main() -> None:
         h = used_hours(gc, cfg)
         print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {result:15} {h:7.2f}/{cfg.max_hours:g} h  "
               f"~{h * cfg.price:6.2f} spent", flush=True)
-        pinger.maybe_send(result, lambda: progress_message(gc, cfg, result))
+        if (result == "running" and cfg.eval_instance
+                and time.monotonic() - last_daily_eval >= DAILY_EVAL_HOURS * 3600):
+            try:
+                if (not pending(store, cfg.run) and not final_due(store, cfg.run)
+                        and store.exists(f"runs/{cfg.run}/checkpoint.bin")):
+                    snap = next_snapshot_name(cfg.run, store.ls("snapshots/"))
+                    store.copy(f"runs/{cfg.run}/checkpoint.bin", f"snapshots/{snap}/checkpoint.bin")
+                    last_daily_eval = time.monotonic()
+            except Exception as e:  # noqa: BLE001 - daily eval scheduling must not stop watcher
+                print(f"daily eval snapshot failed: {e}", flush=True)
         try:
             ev = poll_eval(gc, store, cfg)
         except (RuntimeError, subprocess.CalledProcessError) as e:
             ev = f"gcloud-error: {e}"
+        pinger.maybe_send(result, lambda: progress_message(gc, cfg, result, ev))
         if ev != "idle" and ev != "off":
             print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} eval {ev}", flush=True)
         if ev == "started":
