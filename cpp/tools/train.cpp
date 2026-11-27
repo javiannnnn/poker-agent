@@ -2,9 +2,11 @@
 //          (--iterations N | --minutes M) [--checkpoint-minutes 30] [--out DIR] [--resume]
 //          [--discount-every N] [--discount-until N]
 //          [--dcfr-alpha A] [--dcfr-beta B] [--dcfr-gamma G]
-//          [--prune-after N] [--prune-threshold R] [--prune-prob P] [--strategy-every K]
+//          [--prune-after N] [--prune-threshold R] [--prune-thresholds P0,P1,P2,P3]
+//          [--prune-prob P] [--strategy-every K]
+//          [--strategy-weight-gamma G] [--strategy-weight-period N]
 //          [--sync-checkpoint]
-#include <cerrno>
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
@@ -14,11 +16,6 @@
 #include <map>
 #include <sstream>
 #include <thread>
-#ifdef __unix__
-#include <sys/types.h>
-#include <sys/wait.h>
-#include <unistd.h>
-#endif
 
 #include "abstraction/card_abstraction.h"
 #include "cfr/betting.h"
@@ -90,8 +87,17 @@ int main(int argc, char** argv) {
     if (opt.count("dcfr-gamma")) cfg.dcfr_gamma = std::stod(opt["dcfr-gamma"]);
     if (opt.count("prune-after")) cfg.prune_after = std::stoull(opt["prune-after"]);
     if (opt.count("prune-threshold")) cfg.prune_threshold = std::stof(opt["prune-threshold"]);
+    if (opt.count("prune-thresholds")) {
+      std::stringstream ss(opt["prune-thresholds"]);
+      std::string part;
+      int idx = 0;
+      while (std::getline(ss, part, ',') && idx < 4) cfg.prune_thresholds[idx++] = std::stof(part);
+      if (idx != 4 || ss.good()) throw std::invalid_argument("--prune-thresholds expects 4 comma-separated floats");
+    }
     if (opt.count("prune-prob")) cfg.prune_prob = std::stod(opt["prune-prob"]);
     if (opt.count("strategy-every")) cfg.strategy_every = static_cast<uint32_t>(std::stoul(opt["strategy-every"]));
+    if (opt.count("strategy-weight-gamma")) cfg.strategy_weight_gamma = std::stod(opt["strategy-weight-gamma"]);
+    if (opt.count("strategy-weight-period")) cfg.strategy_weight_period = std::stoull(opt["strategy-weight-period"]);
     if (cfg.strategy_every < 1) throw std::invalid_argument("--strategy-every must be >= 1");
     const double ckpt_minutes = opt.count("checkpoint-minutes") ? std::stod(opt["checkpoint-minutes"]) : 30;
     const char* home = std::getenv("HOME");
@@ -133,81 +139,57 @@ int main(int argc, char** argv) {
       last_ckpt = Clock::now();
     };
 
-#ifdef __unix__
-    pid_t bg_ckpt_pid = -1;
-    auto reap_bg_checkpoint = [&](bool wait) {
-      while (bg_ckpt_pid > 0) {
-        int status = 0;
-        const pid_t r = waitpid(bg_ckpt_pid, &status, wait ? 0 : WNOHANG);
-        if (r == bg_ckpt_pid) {
-          if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
-            std::cerr << "warning: background checkpoint child exited abnormally (status=" << status << ")\n";
-          bg_ckpt_pid = -1;
-        } else if (r == 0) {
-          break;
-        } else if (errno != EINTR) {
-          bg_ckpt_pid = -1;
-        } else if (!wait) {
-          break;
-        }
-      }
-    };
-#endif
+    std::thread bg_ckpt;
+    std::atomic<bool> bg_ckpt_done{true};
+    std::atomic<bool> bg_ckpt_cancel{false};
 
     g_trainer = &trainer;
     std::signal(SIGTERM, on_stop_signal);  // spot preemption notice
     std::signal(SIGINT, on_stop_signal);
     while (trainer.iteration() < target_iters && seconds_since(start) < target_seconds && !g_stop) {
-#ifdef __unix__
-      reap_bg_checkpoint(false);
-#endif
+      const uint64_t step = std::min(chunk, target_iters - trainer.iteration());
+      if (bg_ckpt.joinable()) {
+        if (bg_ckpt_done.load(std::memory_order_acquire) || trainer.will_discount_in(step)) {
+          bg_ckpt.join();
+        }
+      }
       const auto t0 = Clock::now();
-      trainer.run(std::min(chunk, target_iters - trainer.iteration()));
+      trainer.run(step);
       const double dt = seconds_since(t0);
       // Aim for ~5 s chunks so time limits and checkpoints stay responsive.
       chunk = std::max<uint64_t>(1000, static_cast<uint64_t>(chunk * std::clamp(5.0 / std::max(dt, 1e-3), 0.5, 2.0)));
       if (seconds_since(last_ckpt) >= ckpt_minutes * 60) {
-#ifdef __unix__
         if (!sync_checkpoint) {
-          reap_bg_checkpoint(true);
+          if (bg_ckpt.joinable()) bg_ckpt.join();
           const double el = seconds_since(start);
           const uint64_t it = trainer.iteration();
           const double ips = (it - start_iter) / std::max(el, 1e-9);
           const size_t nf = trainer.count_nonfinite();
-          std::cout << std::flush;
-          std::cerr << std::flush;
-          const pid_t pid = fork();
-          if (pid == 0) {
+          pk::CheckpointSnapshot snap = pk::capture_snapshot(trainer);
+          bg_ckpt_done.store(false, std::memory_order_release);
+          bg_ckpt_cancel.store(false, std::memory_order_relaxed);
+          bg_ckpt = std::thread([&, snap = std::move(snap), el, it, ips, nf]() {
             try {
-              pk::save_rotating(out, trainer, tree, meta);
-              std::cout << "[checkpoint] iteration " << it << ", elapsed " << el << " s, "
-                        << ips << " it/s, nonfinite " << nf << std::endl;
-              _exit(0);
+              if (pk::save_rotating_streaming(out, snap, trainer, tree, meta, &bg_ckpt_cancel)) {
+                std::cout << "[checkpoint] iteration " << it << ", elapsed " << el << " s, "
+                          << ips << " it/s, nonfinite " << nf << std::endl;
+              }
             } catch (const std::exception& e) {
               std::cerr << "background checkpoint error: " << e.what() << "\n" << std::flush;
-              _exit(1);
             }
-          } else if (pid > 0) {
-            bg_ckpt_pid = pid;
-            last_ckpt = Clock::now();
-          } else {
-            checkpoint("checkpoint");
-          }
+            bg_ckpt_done.store(true, std::memory_order_release);
+          });
+          last_ckpt = Clock::now();
         } else {
           checkpoint("checkpoint");
         }
-#else
-        checkpoint("checkpoint");
-#endif
       }
     }
     g_trainer = nullptr;
-#ifdef __unix__
-    if (bg_ckpt_pid > 0) {
-      if (g_stop) kill(bg_ckpt_pid, SIGTERM);
-      reap_bg_checkpoint(true);
+    if (bg_ckpt.joinable()) {
+      if (g_stop) bg_ckpt_cancel.store(true, std::memory_order_relaxed);
+      bg_ckpt.join();
     }
-#endif
     checkpoint(g_stop ? "signal" : "final");
   } catch (const std::exception& e) {
     std::cerr << "error: " << e.what() << "\n";

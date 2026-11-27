@@ -4,6 +4,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <limits>
 #include <mutex>
 #include <random>
 #include <string>
@@ -31,10 +32,18 @@ struct MccfrConfig {
   // regret matching plays with probability 0. Terminal children are never skipped.
   uint64_t prune_after = UINT64_MAX;  // never
   float prune_threshold = -3e8f;
+  std::array<float, 4> prune_thresholds = {
+      std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::quiet_NaN(),
+      std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::quiet_NaN()};
   double prune_prob = 0.95;
   // Average-strategy updates happen on 1/strategy_every of iterations, weighted by
   // strategy_every (unbiased; fewer contended writes). 1 = every iteration.
   uint32_t strategy_every = 1;
+  // On-the-fly strategy weighting: 0.0 keeps legacy discount() sweeping strategy_sums_;
+  // > 0.0 weights strategy_sums_ by (1 + iter / strategy_weight_period)^strategy_weight_gamma
+  // and skips strategy_sums_ in discount().
+  double strategy_weight_gamma = 0.0;
+  uint64_t strategy_weight_period = 100'000'000;
 };
 
 // Fixed-point scales used internally by MccfrTrainer.
@@ -97,6 +106,8 @@ class MccfrTrainer {
   std::vector<std::string> rng_states() const;
   void restore(uint64_t iteration, uint64_t discounts, const std::vector<std::string>& rng_states);
   const MccfrConfig& config() const { return cfg_; }
+  bool using_preflop_buffer() const { return use_pre_buf_; }
+  bool will_discount_in(uint64_t count) const;
 
   // Exposed for v1/v2 checkpoint transpose.
   int num_buckets(int street) const { return num_buckets_[street]; }
@@ -163,6 +174,7 @@ class MccfrTrainer {
   template <bool MultiThreaded>
   int64_t load_regret_raw(size_t idx, bool is_hi, const PreflopLocalBuf* pre_buf) const;
 
+  inline double iter_strategy_weight(uint64_t i) const;
   void run_chunk(uint64_t count);
   void worker_body(int tid);
   void discount();
@@ -173,6 +185,7 @@ class MccfrTrainer {
   const Dealer& dealer_;
   const CardAbstraction* fast_ca_ = nullptr;
   MccfrConfig cfg_;
+  std::array<int64_t, 4> prune_thresh_raw_{};
 
   std::array<int, 4> num_buckets_{};
   std::array<size_t, 4> street_actions_{};

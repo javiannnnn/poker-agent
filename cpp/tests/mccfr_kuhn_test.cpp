@@ -289,3 +289,62 @@ TEST(MccfrKuhn, PairedMtTraversalRunsCleanlyOnHunl) {
   for (size_t i = 0; i < tr.num_infoset_actions(); ++i) total_sum += tr.get_strategy_sum(i);
   EXPECT_GT(total_sum, 0.0);
 }
+
+TEST(MccfrKuhn, PreflopBufferEnabledForLargeLean) {
+  const auto abs_dir = test_support::fake_abstraction("pk_fake_abs_prebuf_ll", {169, 2, 2, 2});
+  CardAbstraction ca = CardAbstraction::load(abs_dir);
+  HunlDealer dealer = HunlDealer::from_abstraction(ca);
+  BettingTree tree = BettingTree::build(BettingAbstraction::preset("large_lean"));
+  MccfrConfig c;
+  c.threads = 2;
+  MccfrTrainer tr(tree, dealer, c);
+  EXPECT_TRUE(tr.using_preflop_buffer());
+}
+
+TEST(MccfrKuhn, OnTheFlyLinearStrategyWeightConverges) {
+  BettingTree t = kuhn::build_tree();
+  kuhn::Dealer d;
+  MccfrConfig c = kuhn_config(2);
+  c.strategy_weight_gamma = 1.0;
+  c.strategy_weight_period = 10000;
+  c.strategy_every = 4;
+  MccfrTrainer tr(t, d, c);
+  tr.run(200000);
+  EXPECT_LT(kuhn::exploitability(t, tr), 0.015);
+  EXPECT_NEAR(kuhn::value_p0(t, tr), -1.0 / 18.0, 0.015);
+}
+
+TEST(MccfrKuhn, PerStreetPruneThresholds) {
+  const auto abs_dir = test_support::fake_abstraction("pk_fake_abs_per_street_prune", {169, 2, 2, 2});
+  CardAbstraction ca = CardAbstraction::load(abs_dir);
+  HunlDealer dealer = HunlDealer::from_abstraction(ca);
+  BettingTree tree = BettingTree::build(BettingAbstraction::preset("tiny"));
+  MccfrConfig c;
+  c.threads = 2;
+  c.discount_every = 1000;
+  c.discount_until = 5000;
+  c.prune_after = 500;
+  c.prune_thresholds = {-1e7f, -2e6f, -5e5f, -2e5f};
+  MccfrTrainer tr(tree, dealer, c);
+  EXPECT_TRUE(tr.will_discount_in(1000));
+  EXPECT_FALSE(tr.will_discount_in(500));
+  tr.run(4000);
+  EXPECT_EQ(tr.discounts(), 4u);
+  EXPECT_EQ(tr.count_nonfinite(), 0u);
+}
+
+TEST(MccfrKuhn, FourPassDuplicateDealHunl) {
+  const auto abs_dir = test_support::fake_abstraction("pk_fake_abs_4pass", {169, 2, 2, 2});
+  CardAbstraction ca = CardAbstraction::load(abs_dir);
+  HunlDealer dealer = HunlDealer::from_abstraction(ca);
+  BettingTree tree = BettingTree::build(BettingAbstraction::preset("tiny"));
+  MccfrConfig c;
+  c.seed = 11;
+  c.threads = 1;
+  c.strategy_weight_gamma = 1.0;
+  c.strategy_weight_period = 1000;
+  MccfrTrainer tr(tree, dealer, c);
+  tr.run(4096);
+  EXPECT_EQ(tr.iteration(), 4096u);
+  EXPECT_EQ(tr.count_nonfinite(), 0u);
+}

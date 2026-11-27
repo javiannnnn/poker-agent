@@ -1,5 +1,6 @@
 #include "cfr/checkpoint.h"
 
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <random>
@@ -28,6 +29,23 @@ template <typename T>
 void put_array(std::ofstream& f, const std::vector<T>& v) {
   put_u64(f, v.size());
   f.write(reinterpret_cast<const char*>(v.data()), static_cast<std::streamsize>(v.size() * sizeof(T)));
+}
+
+template <typename T>
+bool put_array_streaming(std::ofstream& f, const std::vector<T>& v, const std::atomic<bool>* cancel) {
+  put_u64(f, v.size());
+  const char* ptr = reinterpret_cast<const char*>(v.data());
+  size_t remaining = v.size() * sizeof(T);
+  constexpr size_t kChunkBytes = 4u << 20;
+  while (remaining > 0) {
+    if (cancel && cancel->load(std::memory_order_relaxed)) return false;
+    const size_t n = std::min(remaining, kChunkBytes);
+    f.write(ptr, static_cast<std::streamsize>(n));
+    if (!f) return false;
+    ptr += n;
+    remaining -= n;
+  }
+  return static_cast<bool>(f);
 }
 
 struct Reader {
@@ -79,6 +97,15 @@ void validate_rng_state(const std::string& s, const std::string& path) {
 
 }  // namespace
 
+CheckpointSnapshot capture_snapshot(const MccfrTrainer& trainer) {
+  CheckpointSnapshot snap;
+  snap.iteration = trainer.iteration();
+  snap.discounts = trainer.discounts();
+  snap.rng_states = trainer.rng_states();
+  snap.hi_regrets = trainer.hi_regrets();
+  return snap;
+}
+
 void save_checkpoint(const fs::path& file, const MccfrTrainer& trainer, const BettingTree& tree,
                      const std::string& abstraction_meta) {
   const fs::path tmp = file.string() + ".tmp";
@@ -102,6 +129,43 @@ void save_checkpoint(const fs::path& file, const MccfrTrainer& trainer, const Be
     if (!f) throw std::runtime_error("failed to write " + tmp.string());
   }
   fs::rename(tmp, file);
+}
+
+bool save_checkpoint_streaming(const fs::path& file, const CheckpointSnapshot& snap,
+                               const MccfrTrainer& trainer, const BettingTree& tree,
+                               const std::string& abstraction_meta,
+                               const std::atomic<bool>* cancel) {
+  const fs::path tmp = file.string() + ".tmp";
+  {
+    std::vector<char> io_buf(kIoBufBytes);
+    std::ofstream f;
+    f.rdbuf()->pubsetbuf(io_buf.data(), static_cast<std::streamsize>(io_buf.size()));
+    f.open(tmp, std::ios::binary);
+    f.write(kMagicV3, 8);
+    put_u64(f, tree.fingerprint());
+    put_str(f, abstraction_meta);
+    put_u64(f, snap.iteration);
+    put_u64(f, snap.discounts);
+    put_u64(f, snap.rng_states.size());
+    for (const auto& r : snap.rng_states) put_str(f, r);
+    put_array(f, snap.hi_regrets);
+    if (!put_array_streaming(f, trainer.lo_regrets(), cancel) ||
+        !put_array_streaming(f, trainer.strategy_sums(), cancel)) {
+      f.close();
+      std::error_code ec;
+      fs::remove(tmp, ec);
+      if (cancel && cancel->load(std::memory_order_relaxed)) return false;
+      throw std::runtime_error("failed to write " + tmp.string());
+    }
+    f.close();
+    if (!f) {
+      std::error_code ec;
+      fs::remove(tmp, ec);
+      throw std::runtime_error("failed to write " + tmp.string());
+    }
+  }
+  fs::rename(tmp, file);
+  return true;
 }
 
 void load_checkpoint(const fs::path& file, MccfrTrainer& trainer, const BettingTree& tree,
@@ -192,6 +256,18 @@ void save_rotating(const fs::path& dir, const MccfrTrainer& trainer, const Betti
   save_checkpoint(fresh, trainer, tree, abstraction_meta);  // complete before rotating
   if (fs::exists(ckpt)) fs::rename(ckpt, prev);
   fs::rename(fresh, ckpt);
+}
+
+bool save_rotating_streaming(const fs::path& dir, const CheckpointSnapshot& snap,
+                             const MccfrTrainer& trainer, const BettingTree& tree,
+                             const std::string& abstraction_meta,
+                             const std::atomic<bool>* cancel) {
+  const fs::path ckpt = dir / "checkpoint.bin", prev = dir / "checkpoint.prev.bin",
+                 fresh = dir / "checkpoint.new.bin";
+  if (!save_checkpoint_streaming(fresh, snap, trainer, tree, abstraction_meta, cancel)) return false;
+  if (fs::exists(ckpt)) fs::rename(ckpt, prev);
+  fs::rename(fresh, ckpt);
+  return true;
 }
 
 fs::path load_latest(const fs::path& dir, MccfrTrainer& trainer, const BettingTree& tree,
