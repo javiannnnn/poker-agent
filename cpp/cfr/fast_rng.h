@@ -47,6 +47,16 @@ class FastRng {
     return static_cast<uint32_t>((static_cast<uint64_t>(static_cast<uint32_t>(next())) * bound) >> 32);
   }
 
+  // Fast division-free ranged uint64 in [0, bound) (128-bit Lemire multiply-high).
+  inline uint64_t uniform_u64(uint64_t bound) {
+#ifdef __SIZEOF_INT128__
+    return static_cast<uint64_t>((static_cast<unsigned __int128>(next()) * bound) >> 64);
+#else
+    const uint64_t r = static_cast<uint64_t>(uniform_f64() * static_cast<double>(bound));
+    return r < bound ? r : bound - 1;
+#endif
+  }
+
   std::array<uint64_t, 4> state() const { return s_; }
   void set_state(const std::array<uint64_t, 4>& st) { s_ = st; }
 

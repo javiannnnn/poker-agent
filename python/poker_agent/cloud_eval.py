@@ -30,6 +30,27 @@ def snapshot_of(run_name: str) -> str:
     return run_name.removesuffix(SEARCH_SUFFIX)
 
 
+def summarize_eval(name: str, results_text: str) -> str:
+    """Concise natural-language summary of a snapshot evaluation for Telegram."""
+    import re
+    pat = re.compile(r"vs\s+([^:]+):\s*([+-]?\d+(?:\.\d+)?)\s*±\s*(\d+(?:\.\d+)?)\s*bb/100")
+    by_opp: dict[str, list[tuple[float, float]]] = {}
+    for line in results_text.splitlines():
+        m = pat.search(line)
+        if m:
+            opp = m.group(1).split("@")[0].split("/")[-1].strip()
+            by_opp.setdefault(opp, []).append((float(m.group(2)), float(m.group(3))))
+    if not by_opp:
+        return f"[eval] {name} finished."
+    parts = []
+    for opp, vals in by_opp.items():
+        avg_bb = sum(b for b, _ in vals) / len(vals)
+        pooled_ci = (sum(c * c for _, c in vals) ** 0.5) / len(vals)
+        sig = "statistically significant" if abs(avg_bb) > pooled_ci else "within noise"
+        parts.append(f"vs {opp}: {avg_bb:+.2f} ± {pooled_ci:.2f} bb/100 ({sig})")
+    return f"[eval] {name} finished. Analysis: " + "; ".join(parts) + "."
+
+
 class CloudEval:
     def __init__(self, store, run: str, data: Path, abs_name: str, betting: str, send, play,
                  play_slumbot=None, sleep=time.sleep, send_photo=None):
@@ -91,16 +112,17 @@ class CloudEval:
             self.send(f"[eval] {name} ({i}/{len(matches)})\nseed {m.seed}: {short}")
         body = "\n".join(lines) + "\n"
         self.store.write(f"evals/{name}/results.txt", body)
+        summary = summarize_eval(name, body)
         sent_chart = False
         if self.send_photo:
             try:
                 sent_chart = bool(self.send_photo(render_eval_chart(name, body),
-                                                  caption=f"[eval] {name} finished",
+                                                  caption=summary[:1024],
                                                   filename=f"eval_{name}.png"))
             except Exception:  # noqa: BLE001 - fall back to text
                 sent_chart = False
         if not sent_chart:
-            self.send(f"[eval] {name} finished\n" + "\n".join(lines))
+            self.send(summary + "\n" + "\n".join(lines))
 
     def evals_waiting(self, skipped: set[str] = frozenset()) -> list[str]:
         if final_due(self.store, self.run) and not self.store.exists(f"snapshots/{self.run}-final/checkpoint.bin"):

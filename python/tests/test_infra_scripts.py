@@ -18,6 +18,8 @@ case "$args" in
   *" compute regions describe "*)
     echo "{\"quotas\": [{\"metric\": \"C2D_CPUS\", \"limit\": ${FAKE_C2D:-96}, \"usage\": 0},"
     echo " {\"metric\": \"PREEMPTIBLE_CPUS\", \"limit\": ${FAKE_PREEMPT:-0}, \"usage\": 0}]}" ;;
+  *" compute project-info describe "*)
+    echo "{\"quotas\": [{\"metric\": \"CPUS_ALL_REGIONS\", \"limit\": ${FAKE_CPUS_ALL:-96}, \"usage\": 0}]}" ;;
   *" storage ls "*) [ -n "${FAKE_LS_OK:-}" ] && exit 0; exit 1 ;;
   *" storage buckets describe "*) exit 0 ;;
   *" iam service-accounts describe "*|*" iam roles describe "*) [ -n "${FAKE_IAM_EXISTS:-}" ] && exit 0; exit 1 ;;
@@ -167,6 +169,23 @@ def test_preflight_passes_with_enough_quota(env):
     assert r.returncode == 0, r.stdout + r.stderr
 
 
+def test_preflight_c3d_checks_cpus_all_regions(env):
+    cfg = Path(env["CONFIG"])
+    cfg.write_text(cfg.read_text().replace("MACHINE=c2d-highmem-56", "MACHINE=c3d-highcpu-90"))
+    env["FAKE_CPUS_ALL"] = "96"
+    assert sh(env, "preflight.sh").returncode == 0
+    env["FAKE_CPUS_ALL"] = "64"
+    r = sh(env, "preflight.sh")
+    assert r.returncode != 0
+    assert "CPUS_ALL_REGIONS" in r.stdout + r.stderr
+
+
+def test_startup_uses_pruned_pgo_probe_and_30m_checkpoints():
+    text = (INFRA / "startup.sh").read_text()
+    assert "--threads 4" in text and "--prune-after 500000" in text
+    assert "--checkpoint-minutes 30" in text
+
+
 def test_create_vm_passes_train_flags(env):
     repo, _ = git_repo(env["tmp"])
     env["FAKE_LS_OK"] = "1"
@@ -217,7 +236,7 @@ def test_create_watcher_enables_private_google_access_and_uploads_config(env):
     text = log(env)
     assert "subnets update default --region=us-central1 --enable-private-ip-google-access" in text
     assert "gs://b/watch/config.env" in text
-    assert "roles/storage.objectViewer" in text
+    assert "roles/storage.objectUser" in text
 
 
 def test_create_watcher_refuses_existing_instance(env):

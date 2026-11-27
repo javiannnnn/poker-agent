@@ -205,3 +205,37 @@ TEST(Checkpoint, ReadsLegacyV2NodeMajorCheckpoint) {
   }
   fs::remove(f);
 }
+
+TEST(Checkpoint, StreamingSaveMatchesSyncAndSupportsCancel) {
+  BettingTree t = kuhn::build_tree();
+  kuhn::Dealer d;
+  const fs::path dir = tmp("pk_ckpt_streaming");
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+
+  MccfrTrainer tr(t, d, cfg());
+  tr.run(1000);
+  const CheckpointSnapshot snap = capture_snapshot(tr);
+  std::atomic<bool> cancel_false{false};
+  EXPECT_TRUE(save_rotating_streaming(dir, snap, tr, t, kMeta, &cancel_false));
+  EXPECT_TRUE(fs::exists(dir / "checkpoint.bin"));
+  EXPECT_FALSE(fs::exists(dir / "checkpoint.new.bin.tmp"));
+
+  MccfrTrainer loaded(t, d, cfg());
+  load_checkpoint(dir / "checkpoint.bin", loaded, t, kMeta);
+  EXPECT_EQ(loaded.iteration(), 1000u);
+  EXPECT_EQ(loaded.hi_regrets(), tr.hi_regrets());
+  EXPECT_EQ(loaded.lo_regrets(), tr.lo_regrets());
+  EXPECT_EQ(loaded.strategy_sums(), tr.strategy_sums());
+
+  tr.run(500);
+  const CheckpointSnapshot snap2 = capture_snapshot(tr);
+  std::atomic<bool> cancel_true{true};
+  EXPECT_FALSE(save_rotating_streaming(dir, snap2, tr, t, kMeta, &cancel_true));
+  EXPECT_FALSE(fs::exists(dir / "checkpoint.new.bin.tmp"));
+  // Existing checkpoint.bin must remain untouched at iteration 1000.
+  MccfrTrainer still_old(t, d, cfg());
+  load_checkpoint(dir / "checkpoint.bin", still_old, t, kMeta);
+  EXPECT_EQ(still_old.iteration(), 1000u);
+  fs::remove_all(dir);
+}

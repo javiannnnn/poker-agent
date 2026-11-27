@@ -126,3 +126,14 @@ TEST(Betting, MediumPresetShape) {
   EXPECT_EQ(actions[3], 393248u);
   check_against_engine(t);
 }
+
+TEST(Betting, LargeLeanPresetShape) {
+  const BettingTree t = BettingTree::build(BettingAbstraction::preset("large_lean"));
+  uint64_t actions[4] = {0, 0, 0, 0};
+  for (uint32_t n = 0; n < t.num_nodes(); ++n)
+    if (t.node(n).player >= 0) actions[t.node(n).street] += t.node(n).num_actions;
+  EXPECT_EQ(actions[0], 1701u);
+  EXPECT_EQ(actions[1], 25328u);
+  EXPECT_EQ(actions[2], 178708u);
+  EXPECT_EQ(actions[3], 549520u);
+}

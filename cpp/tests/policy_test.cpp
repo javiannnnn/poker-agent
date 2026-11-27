@@ -210,7 +210,7 @@ TEST(Policy, PurificationZerosSubThresholdAndMatchesRangeProbs) {
   BlueprintPolicy bp =
       BlueprintPolicy::load(fixture().bp_dir, fixture().abs_dir, BettingAbstraction::preset("tiny"));
   EXPECT_FLOAT_EQ(bp.purify_threshold(), 0.01f);
-  bp.set_purify_threshold(0.45f);
+  bp.set_purify_threshold(0.40f);
   HandState st;
   const auto hole = parse_cards("AsAh");
   const auto probs = bp.action_probs(st, hole.data(), nullptr);
@@ -218,7 +218,7 @@ TEST(Policy, PurificationZerosSubThresholdAndMatchesRangeProbs) {
   bool saw_zero = false;
   for (const auto& [a, p] : probs) {
     if (p == 0.0f) saw_zero = true;
-    else EXPECT_GE(p, 0.45f);
+    else EXPECT_GE(p, 0.40f);
     sum += p;
     const auto rp = bp.range_probs(st, nullptr, a);
     // Find AsAh combo index

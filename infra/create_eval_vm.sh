@@ -7,8 +7,8 @@
 # don't want re-run first. Afterwards pk-watch starts it whenever there is work.
 . "$(dirname "$0")/lib.sh"
 EVAL_INSTANCE="${EVAL_INSTANCE:-pk-eval}"
-EVAL_MACHINE="${EVAL_MACHINE:-e2-custom-6-49152}"
-EVAL_DISK_GB="${EVAL_DISK_GB:-100}"
+EVAL_MACHINE="${EVAL_MACHINE:-e2-custom-4-32768}"
+EVAL_DISK_GB="${EVAL_DISK_GB:-60}"
 sha="$(git rev-parse --short=12 HEAD)"
 if g compute instances describe "$EVAL_INSTANCE" --zone="$ZONE" >/dev/null 2>&1; then
   die "instance $EVAL_INSTANCE already exists (update pk-src-sha with add-metadata instead)"

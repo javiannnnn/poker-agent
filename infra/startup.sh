@@ -26,7 +26,7 @@ if [ ! -x "$SRC/build/pk_train" ]; then
   # 2-pass PGO + LTO + -march=native build (~30 s profile run on the target tree).
   cmake -S "$SRC" -B "$SRC/build-pgo" -G Ninja -DCMAKE_BUILD_TYPE=Release -DPK_NATIVE=ON -DPK_PGO_MODE=GENERATE -DPK_PGO_DIR="$SRC/pgo-data"
   cmake --build "$SRC/build-pgo" --target pk_train
-  "$SRC/build-pgo/pk_train" --name pgo_probe --abstraction "$ABSD" --betting "$BETTING" --threads "$THREADS" --minutes 0.4 --checkpoint-minutes 999 --out /tmp/pgo_out $TRAIN_FLAGS || true
+  "$SRC/build-pgo/pk_train" --name pgo_probe --abstraction "$ABSD" --betting "$BETTING" --threads 4 --minutes 0.4 --checkpoint-minutes 999 --out /tmp/pgo_out --prune-after 500000 --prune-threshold -1000 --strategy-every 8 --discount-every 0 || true
   rm -rf /tmp/pgo_out
   cmake -S "$SRC" -B "$SRC/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DPK_NATIVE=ON -DPK_PGO_MODE=USE -DPK_PGO_DIR="$SRC/pgo-data"
   cmake --build "$SRC/build" --target pk_train
@@ -42,7 +42,7 @@ fi
 NUMA_PREFIX=""
 command -v numactl >/dev/null && NUMA_PREFIX="numactl --interleave=all "
 cat > /etc/pk/run.env <<EOV
-TRAIN_CMD="${NUMA_PREFIX}$SRC/build/pk_train --name $RUN --abstraction $ABSD --betting $BETTING --threads $THREADS --checkpoint-minutes 15 --out $OUT $TRAIN_FLAGS"
+TRAIN_CMD="${NUMA_PREFIX}$SRC/build/pk_train --name $RUN --abstraction $ABSD --betting $BETTING --threads $THREADS --checkpoint-minutes 30 --out $OUT $TRAIN_FLAGS"
 OUT_DIR=$OUT
 GCS_PREFIX=gs://$BUCKET/runs/$RUN
 MAX_HOURS=$MAX_HOURS

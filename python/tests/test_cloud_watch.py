@@ -98,7 +98,7 @@ def test_progress_message_reports_last_checkpoint_and_budget():
     msg = progress_message(gc, CFG, "running")
     assert "[r] running" in msg
     assert "2.0/10 h used, ~$1.82 spent" in msg
-    assert "iteration 410,476,243,563, 6.39M it/s, nonfinite 0" in msg
+    assert "iteration 410.5b, 6.39M it/s, nonfinite 0" in msg
 
 
 def test_progress_message_without_log():
