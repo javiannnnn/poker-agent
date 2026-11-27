@@ -108,6 +108,14 @@ def action_needed(result: str, ev: str, cfg: WatchConfig) -> str:
     return "Action needed: none."
 
 
+def format_iters(n: int) -> str:
+    if n >= 1_000_000_000:
+        return f"{n / 1_000_000_000:.1f}b"
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}m"
+    return f"{n:,}"
+
+
 def progress_message(gc, cfg: WatchConfig, result: str, ev: str = "idle") -> str:
     """Status line for Telegram: last checkpoint from train.log, budget used, spend, and action items."""
     h = used_hours(gc, cfg)
@@ -116,7 +124,7 @@ def progress_message(gc, cfg: WatchConfig, result: str, ev: str = "idle") -> str
     found = CHECKPOINT_RE.findall(gc.cat(f"{cfg.prefix}/train.log") or "")
     if found:
         it, rate, nonfinite = found[-1]
-        lines.append(f"checkpoint: iteration {int(it):,}, {float(rate) / 1e6:.2f}M it/s, nonfinite {nonfinite}")
+        lines.append(f"checkpoint: iteration {format_iters(int(it))}, {float(rate) / 1e6:.2f}M it/s, nonfinite {nonfinite}")
     else:
         lines.append("no checkpoint in train.log yet")
     lines.append(action_needed(result, ev, cfg))
