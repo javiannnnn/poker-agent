@@ -302,12 +302,11 @@ std::vector<float> MccfrTrainer::current_strategy(uint32_t node, uint16_t bucket
   return out;
 }
 
-std::vector<float> MccfrTrainer::average_strategy(uint32_t node, uint16_t bucket) const {
+void MccfrTrainer::average_strategy_into(uint32_t node, uint16_t bucket, float* out) const {
   const int na = nodes_[node].num_actions;
   const size_t base = infoset_index(node, bucket);
   double sum = 0.0;
   for (int a = 0; a < na; ++a) sum += static_cast<double>(strategy_sums_[base + a]);
-  std::vector<float> out(na);
   if (sum > 0.0) {
     const double inv = 1.0 / sum;
     for (int a = 0; a < na; ++a)
@@ -316,6 +315,11 @@ std::vector<float> MccfrTrainer::average_strategy(uint32_t node, uint16_t bucket
     const float u = 1.0f / static_cast<float>(na);
     for (int a = 0; a < na; ++a) out[a] = u;
   }
+}
+
+std::vector<float> MccfrTrainer::average_strategy(uint32_t node, uint16_t bucket) const {
+  std::vector<float> out(nodes_[node].num_actions);
+  average_strategy_into(node, bucket, out.data());
   return out;
 }
 

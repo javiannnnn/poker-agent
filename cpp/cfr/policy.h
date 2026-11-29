@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <memory>
 #include <random>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -15,6 +16,44 @@ namespace pk {
 // Pseudo-harmonic mapping (Ganzfried & Sandholm 2013): probability that a real bet
 // of pot fraction x, with A <= x <= B, is treated as the smaller tree size A.
 double translate_low_prob(double A, double B, double x);
+
+struct OffTreeTranslationInfo {
+  bool triggered = false;
+  std::string real_token;
+  double real_frac = 0.0;
+  double low_frac = 0.0;
+  int low_to = 0;
+  double low_prob = 0.0;
+  double high_frac = 0.0;
+  int high_to = 0;
+  double high_prob = 0.0;
+};
+
+struct BlueprintInspection {
+  uint32_t node_id = 0;
+  uint16_t bucket_id = 0;
+  int num_buckets = 0;
+  bool fallback = false;
+  OffTreeTranslationInfo translation;
+  std::vector<std::pair<Action, float>> raw_probs;
+  std::vector<std::pair<Action, float>> probs;
+};
+
+struct ActionRolloutStats {
+  Action action;
+  double ev_bb = 0.0;
+  double win_pct = 0.0;
+  double fold_eq_pct = 0.0;
+  double showdown_eq_pct = 0.0;
+};
+
+struct BlueprintRiverNode {
+  int player = -1;  // -1 terminal
+  int folder = -1;  // terminal by fold: seat that folded
+  int contrib[2] = {0, 0};
+  uint32_t bp_node = 0;
+  std::vector<int> children;
+};
 
 // Plays a trained blueprint in the real game. Real histories are replayed onto the
 // betting tree (off-tree bets translated); our tree actions are re-sized against the
@@ -42,11 +81,20 @@ class BlueprintPolicy {
                                             const Action& a) const;
   // Samples from action_probs with `rng`.
   Action act(const HandState& real, const Card hole[2], const Card* board, std::mt19937_64& rng) const;
+  BlueprintInspection inspect(const HandState& real, const Card hole[2], const Card* board) const;
+  std::vector<ActionRolloutStats> rollout_action_evs(const HandState& real, const Card hole[2],
+                                                     const Card* board,
+                                                     const std::vector<float>& opp_range,
+                                                     int num_rollouts, uint64_t seed) const;
   void set_purify_threshold(float threshold) { purify_threshold_ = threshold; }
   float purify_threshold() const { return purify_threshold_; }
   uint32_t locate(const HandState& real) const;
   const Node& node(uint32_t n) const;
   size_t strategy_bytes() const;
+
+  uint16_t river_bucket(const Card hole[2], const Card board[5]) const;
+  std::vector<BlueprintRiverNode> river_subtree(const HandState& real) const;
+  void average_strategy_into(uint32_t bp_node, uint16_t bucket, float* out) const;
 
  private:
   struct Impl;

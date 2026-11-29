@@ -361,4 +361,264 @@ Action BlueprintPolicy::act(const HandState& real, const Card hole[2], const Car
   return probs.back().first;
 }
 
+BlueprintInspection BlueprintPolicy::inspect(const HandState& real, const Card hole[2],
+                                             const Card* board) const {
+  if (real.is_terminal()) throw std::invalid_argument("hand is over");
+  BlueprintInspection res;
+
+  uint32_t n = impl_->tree.root();
+  HandState ts, rs;
+  for (const Action& a : history(real)) {
+    if (impl_->tree.node(n).player == -1) break;
+    const Node& node = impl_->tree.node(n);
+    if (a.kind == Action::Bet) {
+      std::vector<std::pair<double, int>> bets;
+      int allin_i = -1;
+      for (int i = 0; i < node.num_actions; ++i) {
+        const Action& t = impl_->tree.action(n, i);
+        if (t.kind == Action::Bet) {
+          bets.emplace_back(fraction_of(ts, t.to), i);
+          if (t.to == ts.legal().max_to) allin_i = i;
+        }
+      }
+      const double x = fraction_of(rs, a.to);
+      std::sort(bets.begin(), bets.end());
+      bool exact = (a.to == rs.legal().max_to && allin_i >= 0);
+      if (!exact) {
+        for (const auto& [frac, _] : bets) {
+          if (std::abs(frac - x) < 1e-4) {
+            exact = true;
+            break;
+          }
+        }
+      }
+      if (!exact && bets.size() >= 2 && x > bets.front().first && x < bets.back().first) {
+        for (size_t k = 0; k + 1 < bets.size(); ++k) {
+          const double A = bets[k].first, B = bets[k + 1].first;
+          if (x >= A && x <= B) {
+            const double p = translate_low_prob(A, B, x);
+            OffTreeTranslationInfo info;
+            info.triggered = true;
+            info.real_token = a.str();
+            info.real_frac = x;
+            info.low_frac = A;
+            info.low_to = bet_to_for_fraction(rs, A);
+            info.low_prob = p;
+            info.high_frac = B;
+            info.high_to = bet_to_for_fraction(rs, B);
+            info.high_prob = 1.0 - p;
+            res.translation = std::move(info);
+            break;
+          }
+        }
+      }
+    }
+    const int i = impl_->map_child(n, ts, rs, a);
+    ts.apply(impl_->tree.action(n, i));
+    rs.apply(a);
+    n = impl_->tree.child(n, i);
+  }
+
+  const Node& node = impl_->tree.node(n);
+  res.node_id = n;
+  res.fallback = (node.player == -1 || node.street != real.street());
+  res.num_buckets = impl_->ca.num_buckets(real.street());
+  res.bucket_id = impl_->ca.bucket(real.street(), hole, board);
+
+  const std::vector<std::pair<Action, float>> fallback = {{passive(real), 1.0f}};
+  if (res.fallback) {
+    res.raw_probs = fallback;
+    res.probs = fallback;
+    return res;
+  }
+
+  const auto strat = impl_->trainer.average_strategy(n, res.bucket_id);
+  const std::vector<Action> mapped = impl_->real_actions(n, ts, real);
+  std::map<std::string, std::pair<Action, float>> merged;
+  for (int i = 0; i < node.num_actions; ++i) {
+    auto& slot = merged[mapped[i].str()];
+    slot.first = mapped[i];
+    slot.second += strat[i];
+  }
+  std::vector<float> raw_vec, pur_vec;
+  float total = 0.0f;
+  for (auto& [_, v] : merged) {
+    res.raw_probs.push_back(v);
+    res.probs.push_back(v);
+    raw_vec.push_back(v.second);
+    total += v.second;
+  }
+  if (total <= 0.0f) {
+    res.raw_probs = fallback;
+    res.probs = fallback;
+    return res;
+  }
+  const float inv = 1.0f / total;
+  for (float& p : raw_vec) p *= inv;
+  pur_vec = raw_vec;
+  purify_probs(pur_vec.data(), static_cast<int>(pur_vec.size()), purify_threshold_);
+  for (size_t i = 0; i < res.probs.size(); ++i) {
+    res.raw_probs[i].second = raw_vec[i];
+    res.probs[i].second = pur_vec[i];
+  }
+  return res;
+}
+
+std::vector<ActionRolloutStats> BlueprintPolicy::rollout_action_evs(
+    const HandState& real, const Card hole[2], const Card* board,
+    const std::vector<float>& opp_range, int num_rollouts, uint64_t seed) const {
+  if (real.is_terminal()) throw std::invalid_argument("hand is over");
+  if (num_rollouts < 1) num_rollouts = 1;
+
+  static constexpr int kBoardLen[4] = {0, 3, 4, 5};
+  const int nb = kBoardLen[real.street()];
+  CardMask used = card_bit(hole[0]) | card_bit(hole[1]);
+  for (int i = 0; i < nb; ++i) used |= card_bit(board[i]);
+
+  std::vector<int> live_combos;
+  std::vector<double> cdf;
+  double total_w = 0.0;
+  const bool has_range = (opp_range.size() == kNumCombos);
+  for (int k = 0; k < kNumCombos; ++k) {
+    const Combo& c = combos()[k];
+    if (used & (card_bit(c.c[0]) | card_bit(c.c[1]))) continue;
+    const double w = has_range ? static_cast<double>(opp_range[k]) : 1.0;
+    if (w <= 0.0) continue;
+    total_w += w;
+    live_combos.push_back(k);
+    cdf.push_back(total_w);
+  }
+  if (live_combos.empty()) {
+    for (int k = 0; k < kNumCombos; ++k) {
+      const Combo& c = combos()[k];
+      if (used & (card_bit(c.c[0]) | card_bit(c.c[1]))) continue;
+      total_w += 1.0;
+      live_combos.push_back(k);
+      cdf.push_back(total_w);
+    }
+  }
+
+  const Seat bot_seat = real.to_act();
+  const int base_committed = real.committed(bot_seat);
+  const double bb = static_cast<double>(real.config().bb);
+  const auto probs = action_probs(real, hole, board);
+
+  std::mt19937_64 rng(seed);
+  std::vector<ActionRolloutStats> out;
+  out.reserve(probs.size());
+
+  for (const auto& [act_opt, _] : probs) {
+    ActionRolloutStats st_out;
+    st_out.action = act_opt;
+    if (act_opt.kind == Action::Fold) {
+      out.push_back(st_out);
+      continue;
+    }
+
+    double sum_ev_chips = 0.0;
+    double sum_fold_wins = 0.0;
+    double sum_sd_wins = 0.0;
+
+    for (int r = 0; r < num_rollouts; ++r) {
+      const double u = std::uniform_real_distribution<double>(0.0, total_w)(rng);
+      auto it = std::lower_bound(cdf.begin(), cdf.end(), u);
+      const size_t idx = std::min(live_combos.size() - 1, static_cast<size_t>(it - cdf.begin()));
+      const Combo& opp_c = combos()[live_combos[idx]];
+      const Card opp_hole[2] = {opp_c.c[0], opp_c.c[1]};
+
+      Card full_board[5] = {};
+      for (int i = 0; i < nb; ++i) full_board[i] = board[i];
+      CardMask deal_used = used | card_bit(opp_hole[0]) | card_bit(opp_hole[1]);
+      std::vector<Card> deck;
+      deck.reserve(52);
+      for (int c = 0; c < kNumCards; ++c) {
+        if (!(deal_used & card_bit(c))) deck.push_back(static_cast<Card>(c));
+      }
+      for (int i = nb; i < 5; ++i) {
+        const size_t pick = std::uniform_int_distribution<size_t>(0, deck.size() - 1)(rng);
+        full_board[i] = deck[pick];
+        deck[pick] = deck.back();
+        deck.pop_back();
+      }
+
+      HandState sim = real;
+      sim.apply(act_opt);
+      while (!sim.is_terminal()) {
+        const Seat s = sim.to_act();
+        const Card* h_ptr = (s == bot_seat) ? hole : opp_hole;
+        const Card* b_ptr = kBoardLen[sim.street()] > 0 ? full_board : nullptr;
+        sim.apply(act(sim, h_ptr, b_ptr, rng));
+      }
+
+      const int net = sim.net_chips(bot_seat, hole, opp_hole, full_board);
+      sum_ev_chips += static_cast<double>(net + base_committed);
+      if (sim.ended_by_fold()) {
+        if (net > 0) sum_fold_wins += 1.0;
+      } else {
+        if (net > 0) sum_sd_wins += 1.0;
+        else if (net == 0) sum_sd_wins += 0.5;
+      }
+    }
+
+    st_out.ev_bb = (sum_ev_chips / num_rollouts) / bb;
+    st_out.fold_eq_pct = (sum_fold_wins / num_rollouts) * 100.0;
+    st_out.showdown_eq_pct = (sum_sd_wins / num_rollouts) * 100.0;
+    st_out.win_pct = st_out.fold_eq_pct + st_out.showdown_eq_pct;
+    out.push_back(st_out);
+  }
+
+  return out;
+}
+
+uint16_t BlueprintPolicy::river_bucket(const Card hole[2], const Card board[5]) const {
+  return impl_->ca.bucket(3, hole, board);
+}
+
+std::vector<BlueprintRiverNode> BlueprintPolicy::river_subtree(const HandState& real) const {
+  if (real.street() != 3 || real.is_terminal())
+    throw std::invalid_argument("river_subtree requires a live river state");
+  const auto [root_n, root_ts] = impl_->locate(real);
+  std::vector<BlueprintRiverNode> nodes;
+  auto build = [&](auto& self, uint32_t bp_n, const HandState& ts_cur, HandState rs_cur) -> int {
+    const int id = static_cast<int>(nodes.size());
+    nodes.emplace_back();
+    if (rs_cur.is_terminal()) {
+      nodes[id].contrib[0] = rs_cur.committed(Seat::BigBlind);
+      nodes[id].contrib[1] = rs_cur.committed(Seat::SmallBlind);
+      if (rs_cur.ended_by_fold())
+        nodes[id].folder = rs_cur.committed(Seat::BigBlind) < rs_cur.committed(Seat::SmallBlind) ? 0 : 1;
+      return id;
+    }
+    const Node& bnode = impl_->tree.node(bp_n);
+    if (bnode.player == -1 || bnode.street != 3) {
+      while (!rs_cur.is_terminal()) rs_cur.apply(passive(rs_cur));
+      nodes[id].contrib[0] = rs_cur.committed(Seat::BigBlind);
+      nodes[id].contrib[1] = rs_cur.committed(Seat::SmallBlind);
+      return id;
+    }
+    nodes[id].contrib[0] = rs_cur.committed(Seat::BigBlind);
+    nodes[id].contrib[1] = rs_cur.committed(Seat::SmallBlind);
+    nodes[id].player = static_cast<int>(rs_cur.to_act());
+    nodes[id].bp_node = bp_n;
+    const std::vector<Action> mapped = impl_->real_actions(bp_n, ts_cur, rs_cur);
+    nodes[id].children.reserve(bnode.num_actions);
+    for (int i = 0; i < bnode.num_actions; ++i) {
+      HandState ts_next = ts_cur;
+      ts_next.apply(impl_->tree.action(bp_n, i));
+      HandState rs_next = rs_cur;
+      rs_next.apply(mapped[i]);
+      const int child = self(self, impl_->tree.child(bp_n, i), ts_next, std::move(rs_next));
+      nodes[id].children.push_back(child);
+    }
+    return id;
+  };
+  build(build, root_n, root_ts, real);
+  return nodes;
+}
+
+void BlueprintPolicy::average_strategy_into(uint32_t bp_node, uint16_t bucket, float* out) const {
+  impl_->trainer.average_strategy_into(bp_node, bucket, out);
+  purify_probs(out, impl_->tree.node(bp_node).num_actions, purify_threshold_);
+}
+
 }  // namespace pk
