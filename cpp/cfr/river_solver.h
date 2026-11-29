@@ -18,6 +18,20 @@ struct RiverSolverConfig {
 
 using Range = std::array<std::vector<float>, 2>;  // per seat, kNumCombos reach weights
 
+struct RiverActionStats {
+  Action action;
+  float prob = 0.0f;
+  double ev_bb = 0.0;
+  double win_pct = 0.0;
+  double fold_eq_pct = 0.0;
+  double showdown_eq_pct = 0.0;
+};
+
+struct RiverChildSummary {
+  Action branch;
+  std::vector<std::pair<Action, float>> responses;
+};
+
 // Discounted CFR (alpha 1.5, beta 0, gamma 2) on a river subgame whose root is `root`
 // (a river state) and whose tree contains every action of `path` (real actions from
 // root, inserted where the bet sizes would miss them). Ranges must zero combos that
@@ -38,6 +52,9 @@ class RiverSolution {
   // strategy, in chips per (compatible) deal. 0 at equilibrium.
   double exploitability() const;
   size_t num_nodes() const { return nodes_.size(); }
+  size_t num_active() const { return num_active_; }
+  std::vector<RiverActionStats> action_stats(int node, int combo, int big_blind) const;
+  std::vector<RiverChildSummary> child_summaries(int node) const;
 
  private:
   struct TreeNode {
