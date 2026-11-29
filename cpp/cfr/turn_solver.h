@@ -16,8 +16,8 @@ struct TurnSolverConfig {
   std::vector<double> first_bet{0.33, 0.5, 0.75, 1.0, 1.5};
   std::vector<double> raise{0.5, 1.0};
   int max_raises = 2;
-  int iterations = 150;
-  int river_samples = 8;  // river cards per iteration (<=0 or >=48 uses all 48)
+  int iterations = 50;
+  int river_samples = 4;  // river cards per iteration (<=0 or >=48 uses all 48)
 };
 
 class TurnSolution {
