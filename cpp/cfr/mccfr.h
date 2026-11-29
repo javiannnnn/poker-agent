@@ -85,6 +85,7 @@ class MccfrTrainer {
 
   std::vector<float> current_strategy(uint32_t node, uint16_t bucket) const;
   std::vector<float> average_strategy(uint32_t node, uint16_t bucket) const;
+  void average_strategy_into(uint32_t node, uint16_t bucket, float* out) const;
   size_t count_nonfinite() const { return 0; }
   // Frees regret tables (read-only use, e.g. a playing policy). run() then throws.
   void release_regrets();
