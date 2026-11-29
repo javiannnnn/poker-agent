@@ -4,6 +4,7 @@
 #include <cmath>
 #include <numeric>
 #include <stdexcept>
+#include <unordered_map>
 
 #include "cfr/betting.h"
 #include "engine/eval.h"
@@ -113,15 +114,48 @@ TurnSolution TurnSolution::solve(const HandState& root, const Card board[4], con
   s.val_.assign(s.nodes_.size(), std::vector<float>(m, 0.0f));
   s.reach_.assign(s.nodes_.size(), std::vector<float>(m, 0.0f));
   size_t max_sub_nodes = 1, max_sub_actions = 1;
-  for (const auto& nd : s.nodes_) {
+  uint16_t max_bucket = 0;
+  for (const auto& rd : s.river_cards_)
+    for (size_t idx = 0; idx < m; ++idx)
+      if (!rd.clashes[idx]) max_bucket = std::max(max_bucket, rd.bucket[idx]);
+
+  std::unordered_map<uint32_t, int> bp_to_local;
+  std::vector<uint32_t> local_bp_nodes;
+  for (auto& nd : s.nodes_) {
     max_sub_nodes = std::max(max_sub_nodes, nd.river_sub.size());
-    for (const auto& sn : nd.river_sub)
+    nd.river_sub_bp_idx.assign(nd.river_sub.size(), -1);
+    for (size_t si = 0; si < nd.river_sub.size(); ++si) {
+      const auto& sn = nd.river_sub[si];
       max_sub_actions = std::max(max_sub_actions, sn.children.size());
+      if (sn.player >= 0) {
+        auto [it, inserted] = bp_to_local.emplace(sn.bp_node, static_cast<int>(local_bp_nodes.size()));
+        if (inserted) local_bp_nodes.push_back(sn.bp_node);
+        nd.river_sub_bp_idx[si] = it->second;
+      }
+    }
   }
+
+  s.bp_bucket_stride_ = static_cast<size_t>(max_bucket) + 1;
+  s.bp_action_stride_ = max_sub_actions;
+  if (!local_bp_nodes.empty()) {
+    std::vector<uint8_t> seen_bucket(s.bp_bucket_stride_, 0);
+    for (const auto& rd : s.river_cards_)
+      for (size_t idx = 0; idx < m; ++idx)
+        if (!rd.clashes[idx]) seen_bucket[rd.bucket[idx]] = 1;
+    s.bp_strat_.assign(local_bp_nodes.size() * s.bp_bucket_stride_ * s.bp_action_stride_, 0.0f);
+    for (size_t li = 0; li < local_bp_nodes.size(); ++li) {
+      const uint32_t bpn = local_bp_nodes[li];
+      for (size_t b = 0; b < s.bp_bucket_stride_; ++b) {
+        if (!seen_bucket[b]) continue;
+        float* dst = &s.bp_strat_[(li * s.bp_bucket_stride_ + b) * s.bp_action_stride_];
+        bp.average_strategy_into(bpn, static_cast<uint16_t>(b), dst);
+      }
+    }
+  }
+
   s.tmp_sum_.assign(m, 0.0f);
   s.tmp_masked_reach_.assign(m, 0.0f);
   s.tmp_leaf_v_.assign(m, 0.0f);
-  s.sub_probs_.assign(max_sub_actions, 0.0f);
   s.sub_val_.assign(max_sub_nodes, std::vector<float>(m, 0.0f));
   s.sub_reach_.assign(max_sub_nodes, std::vector<float>(m, 0.0f));
 
@@ -141,10 +175,10 @@ TurnSolution TurnSolution::solve(const HandState& root, const Card board[4], con
     const float neg_w = 0.5f;
     const float strat_w = static_cast<float>(std::pow(static_cast<double>(t) / (t + 1), 2));
     for (int p = 0; p < 2; ++p)
-      s.cfr(0, p, s.compact_range_[1 - p].data(), bp, river_idxs, pos_w, neg_w, strat_w);
+      s.cfr(0, p, s.compact_range_[1 - p].data(), river_idxs, pos_w, neg_w, strat_w);
   }
 
-  for (auto* v : {&s.regret_, &s.sigma_, &s.tmp_sum_, &s.tmp_masked_reach_, &s.tmp_leaf_v_, &s.sub_probs_})
+  for (auto* v : {&s.regret_, &s.sigma_, &s.tmp_sum_, &s.tmp_masked_reach_, &s.tmp_leaf_v_, &s.bp_strat_})
     std::vector<float>().swap(*v);
   for (auto* v : {&s.val_, &s.reach_, &s.sub_val_, &s.sub_reach_})
     std::vector<std::vector<float>>().swap(*v);
@@ -294,9 +328,9 @@ void TurnSolution::eval_showdown_on_river(int ri, double pay, const float* opp_r
   }
 }
 
-void TurnSolution::eval_river_subtree(const std::vector<BlueprintRiverNode>& sub, int sn, int p,
-                                      int ri, const float* opp_reach, const BlueprintPolicy& bp,
-                                      float* out) const {
+void TurnSolution::eval_river_subtree(const std::vector<BlueprintRiverNode>& sub,
+                                      const std::vector<int>& sub_bp_idx, int sn, int p, int ri,
+                                      const float* opp_reach, float* out) const {
   const int m = static_cast<int>(num_active_);
   const RiverCardData& rd = river_cards_[ri];
   const BlueprintRiverNode& node = sub[sn];
@@ -320,15 +354,15 @@ void TurnSolution::eval_river_subtree(const std::vector<BlueprintRiverNode>& sub
   }
 
   const int na = static_cast<int>(node.children.size());
-  float* probs = sub_probs_.data();
+  const size_t bp_base = static_cast<size_t>(sub_bp_idx[sn]) * bp_bucket_stride_;
   if (node.player == p) {
     for (int a = 0; a < na; ++a) {
       const int ch = node.children[a];
-      eval_river_subtree(sub, ch, p, ri, opp_reach, bp, sub_val_[ch].data());
+      eval_river_subtree(sub, sub_bp_idx, ch, p, ri, opp_reach, sub_val_[ch].data());
     }
     for (int k = 0; k < m; ++k) {
       if (rd.clashes[k]) continue;
-      bp.average_strategy_into(node.bp_node, rd.bucket[k], probs);
+      const float* probs = &bp_strat_[(bp_base + rd.bucket[k]) * bp_action_stride_];
       double acc = 0.0;
       for (int a = 0; a < na; ++a) acc += probs[a] * sub_val_[node.children[a]][k];
       out[k] = static_cast<float>(acc);
@@ -336,25 +370,33 @@ void TurnSolution::eval_river_subtree(const std::vector<BlueprintRiverNode>& sub
     return;
   }
 
-  // Opponent node: split opp_reach by blueprint strategy and sum child values.
+  // Opponent node: split opp_reach by blueprint strategy and skip zero-reach branches.
   for (int a = 0; a < na; ++a) {
     float* cr = sub_reach_[node.children[a]].data();
     std::fill(cr, cr + m, 0.0f);
   }
+  uint64_t active_mask = 0;
   for (int k = 0; k < m; ++k) {
     if (rd.clashes[k] || opp_reach[k] <= 0.0f) continue;
-    bp.average_strategy_into(node.bp_node, rd.bucket[k], probs);
-    for (int a = 0; a < na; ++a) sub_reach_[node.children[a]][k] = opp_reach[k] * probs[a];
+    const float* probs = &bp_strat_[(bp_base + rd.bucket[k]) * bp_action_stride_];
+    for (int a = 0; a < na; ++a) {
+      const float w = opp_reach[k] * probs[a];
+      if (w > 0.0f) {
+        sub_reach_[node.children[a]][k] = w;
+        if (a < 64) active_mask |= (1ULL << a);
+      }
+    }
   }
   for (int a = 0; a < na; ++a) {
+    if (a < 64 && !(active_mask & (1ULL << a))) continue;
     const int ch = node.children[a];
-    eval_river_subtree(sub, ch, p, ri, sub_reach_[ch].data(), bp, sub_val_[ch].data());
+    eval_river_subtree(sub, sub_bp_idx, ch, p, ri, sub_reach_[ch].data(), sub_val_[ch].data());
     const float* cv = sub_val_[ch].data();
     for (int k = 0; k < m; ++k) out[k] += cv[k];
   }
 }
 
-void TurnSolution::terminal_or_leaf(int n, int p, const float* opp_reach, const BlueprintPolicy& bp,
+void TurnSolution::terminal_or_leaf(int n, int p, const float* opp_reach,
                                     const std::vector<int>& river_idxs, float* v) const {
   const auto& node = nodes_[n];
   const int m = static_cast<int>(num_active_);
@@ -379,7 +421,7 @@ void TurnSolution::terminal_or_leaf(int n, int p, const float* opp_reach, const 
     const RiverCardData& rd = river_cards_[ri];
     for (int k = 0; k < m; ++k) masked_reach[k] = rd.clashes[k] ? 0.0f : opp_reach[k];
     if (node.is_river_leaf) {
-      eval_river_subtree(node.river_sub, 0, p, ri, masked_reach, bp, tmp_v);
+      eval_river_subtree(node.river_sub, node.river_sub_bp_idx, 0, p, ri, masked_reach, tmp_v);
     } else {
       std::fill(tmp_v, tmp_v + m, 0.0f);
       eval_showdown_on_river(ri, node.contrib[p], masked_reach, tmp_v);
@@ -389,13 +431,12 @@ void TurnSolution::terminal_or_leaf(int n, int p, const float* opp_reach, const 
   }
 }
 
-void TurnSolution::cfr(int n, int p, const float* opp_reach, const BlueprintPolicy& bp,
-                       const std::vector<int>& river_idxs, float pos_w, float neg_w,
-                       float strat_w) {
+void TurnSolution::cfr(int n, int p, const float* opp_reach, const std::vector<int>& river_idxs,
+                       float pos_w, float neg_w, float strat_w) {
   const auto& node = nodes_[n];
   float* v = val_[n].data();
   if (node.player < 0)
-    return terminal_or_leaf(n, p, opp_reach, bp, river_idxs, v);
+    return terminal_or_leaf(n, p, opp_reach, river_idxs, v);
 
   const size_t na = node.actions.size();
   const int m = static_cast<int>(num_active_);
@@ -406,7 +447,7 @@ void TurnSolution::cfr(int n, int p, const float* opp_reach, const BlueprintPoli
 
   if (node.player == p) {
     for (int a = 0; a < nchild; ++a)
-      cfr(node.children[a], p, opp_reach, bp, river_idxs, pos_w, neg_w, strat_w);
+      cfr(node.children[a], p, opp_reach, river_idxs, pos_w, neg_w, strat_w);
     for (size_t a = 0; a < na; ++a) {
       const float* cv = val_[node.children[a]].data();
       const float* sa = sigma + a * m;
@@ -433,7 +474,7 @@ void TurnSolution::cfr(int n, int p, const float* opp_reach, const BlueprintPoli
       cr[h] = opp_reach[h] * sa[h];
       sb[h] += strat_w * cr[h];
     }
-    cfr(node.children[a], p, cr, bp, river_idxs, pos_w, neg_w, strat_w);
+    cfr(node.children[a], p, cr, river_idxs, pos_w, neg_w, strat_w);
     const float* cv = val_[node.children[a]].data();
     for (int h = 0; h < m; ++h) v[h] += cv[h];
   }
