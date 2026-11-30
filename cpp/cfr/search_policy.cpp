@@ -35,7 +35,8 @@ TurnSolverConfig default_turn_cfg(const RiverSolverConfig& cfg) {
   tc.first_bet = {0.5, 1.0};
   tc.raise = {1.0};
   tc.max_raises = cfg.max_raises;
-  tc.iterations = cfg.iterations > 0 ? std::min(cfg.iterations, 150) : 0;
+  tc.iterations = cfg.iterations > 0 ? std::min(cfg.iterations, 50) : 0;
+  tc.river_samples = 4;
   return tc;
 }
 

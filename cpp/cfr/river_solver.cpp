@@ -318,4 +318,167 @@ double RiverSolution::exploitability() const {
   return gain / 2 / pairs;
 }
 
+std::vector<RiverActionStats> RiverSolution::action_stats(int node, int combo, int big_blind) const {
+  const auto& nd = nodes_[node];
+  std::vector<RiverActionStats> out;
+  if (nd.player < 0 || num_active_ == 0 || big_blind <= 0) return out;
+
+  const int p = nd.player;
+  const int idx = combo_to_active_[combo];
+  const int m = static_cast<int>(num_active_);
+  if (idx < 0) return out;
+
+  // Compute opponent reach at `node` by walking from root (0) to `node`.
+  // Simple DFS to find path from 0 to `node`.
+  std::vector<int> path_nodes, path_actions;
+  auto find_path = [&](auto& self, int cur) -> bool {
+    if (cur == node) return true;
+    for (size_t a = 0; a < nodes_[cur].children.size(); ++a) {
+      if (self(self, nodes_[cur].children[a])) {
+        path_nodes.push_back(cur);
+        path_actions.push_back(static_cast<int>(a));
+        return true;
+      }
+    }
+    return false;
+  };
+  find_path(find_path, 0);
+
+  std::vector<double> opp_reach(compact_range_[1 - p].begin(), compact_range_[1 - p].end());
+  for (int step = static_cast<int>(path_nodes.size()) - 1; step >= 0; --step) {
+    const int pn = path_nodes[step];
+    const int pa = path_actions[step];
+    if (nodes_[pn].player == 1 - p) {
+      for (int h = 0; h < m; ++h) opp_reach[h] *= prob_active(pn, pa, h);
+    }
+  }
+
+  // Recursive EV and win-rate (fold + showdown) for active combo `idx` under average strategy.
+  struct EvalOutcome {
+    double ev_chips = 0.0;
+    double fold_win_w = 0.0;
+    double sd_win_w = 0.0;
+    double total_w = 0.0;
+  };
+
+  const uint8_t c0 = active_c0_[idx], c1 = active_c1_[idx];
+  const uint32_t my_rank = active_rank_[idx];
+  const int base_contrib = nd.contrib[p];
+
+  auto eval_subtree = [&](auto& self, int cur, const std::vector<double>& opp_r) -> EvalOutcome {
+    const auto& cn = nodes_[cur];
+    if (cn.player < 0) {
+      EvalOutcome res;
+      double compat_sum = 0.0;
+      for (int h = 0; h < m; ++h) {
+        if (opp_r[h] <= 0.0) continue;
+        if (active_c0_[h] == c0 || active_c0_[h] == c1 || active_c1_[h] == c0 || active_c1_[h] == c1)
+          continue;
+        compat_sum += opp_r[h];
+        if (cn.folder >= 0) {
+          if (cn.folder != p) res.fold_win_w += opp_r[h];
+        } else {
+          if (my_rank > active_rank_[h]) res.sd_win_w += opp_r[h];
+          else if (my_rank == active_rank_[h]) res.sd_win_w += 0.5 * opp_r[h];
+        }
+      }
+      res.total_w = compat_sum;
+      if (compat_sum <= 0.0) return res;
+      if (cn.folder >= 0) {
+        const double pay = cn.folder == p ? -cn.contrib[p] : cn.contrib[1 - p];
+        res.ev_chips = (pay + base_contrib) * compat_sum;
+      } else {
+        double sd_chips = 0.0;
+        for (int h = 0; h < m; ++h) {
+          if (opp_r[h] <= 0.0) continue;
+          if (active_c0_[h] == c0 || active_c0_[h] == c1 || active_c1_[h] == c0 || active_c1_[h] == c1)
+            continue;
+          const double pay = my_rank > active_rank_[h]
+                                 ? static_cast<double>(cn.contrib[p])
+                                 : (my_rank < active_rank_[h] ? -static_cast<double>(cn.contrib[p]) : 0.0);
+          sd_chips += (pay + base_contrib) * opp_r[h];
+        }
+        res.ev_chips = sd_chips;
+      }
+      return res;
+    }
+
+    EvalOutcome tot;
+    if (cn.player == p) {
+      for (size_t a = 0; a < cn.actions.size(); ++a) {
+        const double pr = prob_active(cur, static_cast<int>(a), idx);
+        if (pr <= 0.0) continue;
+        const EvalOutcome sub = self(self, cn.children[a], opp_r);
+        tot.ev_chips += pr * sub.ev_chips;
+        tot.fold_win_w += pr * sub.fold_win_w;
+        tot.sd_win_w += pr * sub.sd_win_w;
+        tot.total_w += pr * sub.total_w;
+      }
+      return tot;
+    }
+
+    std::vector<double> next_r(m, 0.0);
+    for (size_t a = 0; a < cn.actions.size(); ++a) {
+      for (int h = 0; h < m; ++h) next_r[h] = opp_r[h] * prob_active(cur, static_cast<int>(a), h);
+      const EvalOutcome sub = self(self, cn.children[a], next_r);
+      tot.ev_chips += sub.ev_chips;
+      tot.fold_win_w += sub.fold_win_w;
+      tot.sd_win_w += sub.sd_win_w;
+      tot.total_w += sub.total_w;
+    }
+    return tot;
+  };
+
+  for (size_t a = 0; a < nd.actions.size(); ++a) {
+    RiverActionStats st;
+    st.action = nd.actions[a];
+    st.prob = prob_active(node, static_cast<int>(a), idx);
+    if (st.action.kind == Action::Fold) {
+      out.push_back(st);
+      continue;
+    }
+    const EvalOutcome eo = eval_subtree(eval_subtree, nd.children[a], opp_reach);
+    if (eo.total_w > 0.0) {
+      st.ev_bb = (eo.ev_chips / eo.total_w) / static_cast<double>(big_blind);
+      st.fold_eq_pct = (eo.fold_win_w / eo.total_w) * 100.0;
+      st.showdown_eq_pct = (eo.sd_win_w / eo.total_w) * 100.0;
+      st.win_pct = st.fold_eq_pct + st.showdown_eq_pct;
+    }
+    out.push_back(st);
+  }
+  return out;
+}
+
+std::vector<RiverChildSummary> RiverSolution::child_summaries(int node) const {
+  const auto& nd = nodes_[node];
+  std::vector<RiverChildSummary> out;
+  if (nd.player < 0 || num_active_ == 0) return out;
+  const int opp = 1 - nd.player;
+  const int m = static_cast<int>(num_active_);
+
+  for (size_t a = 0; a < nd.actions.size(); ++a) {
+    if (nd.actions[a].kind == Action::Fold) continue;
+    const int ch = nd.children[a];
+    if (nodes_[ch].player < 0) continue;
+    RiverChildSummary cs;
+    cs.branch = nd.actions[a];
+    double w_sum = 0.0;
+    std::vector<double> act_w(nodes_[ch].actions.size(), 0.0);
+    for (int h = 0; h < m; ++h) {
+      const double w = compact_range_[opp][h];
+      if (w <= 0.0) continue;
+      w_sum += w;
+      for (size_t ca = 0; ca < nodes_[ch].actions.size(); ++ca) {
+        act_w[ca] += w * prob_active(ch, static_cast<int>(ca), h);
+      }
+    }
+    for (size_t ca = 0; ca < nodes_[ch].actions.size(); ++ca) {
+      const float freq = w_sum > 0.0 ? static_cast<float>(act_w[ca] / w_sum) : 0.0f;
+      cs.responses.emplace_back(nodes_[ch].actions[ca], freq);
+    }
+    out.push_back(std::move(cs));
+  }
+  return out;
+}
+
 }  // namespace pk

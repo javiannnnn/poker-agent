@@ -16,8 +16,8 @@ struct TurnSolverConfig {
   std::vector<double> first_bet{0.33, 0.5, 0.75, 1.0, 1.5};
   std::vector<double> raise{0.5, 1.0};
   int max_raises = 2;
-  int iterations = 150;
-  int river_samples = 8;  // river cards per iteration (<=0 or >=48 uses all 48)
+  int iterations = 50;
+  int river_samples = 4;  // river cards per iteration (<=0 or >=48 uses all 48)
 };
 
 class TurnSolution {
@@ -42,6 +42,7 @@ class TurnSolution {
     std::vector<Action> actions;
     std::vector<int> children;
     std::vector<BlueprintRiverNode> river_sub;
+    std::vector<int> river_sub_bp_idx;  // parallel to river_sub: index into bp_strat_
     size_t offset = 0;
   };
 
@@ -55,20 +56,24 @@ class TurnSolution {
 
   void build(const HandState& st, int raises, const std::vector<Action>& path, size_t depth,
              bool on_path, const BlueprintPolicy& bp, const TurnSolverConfig& cfg);
-  void cfr(int n, int p, const float* opp_reach, const BlueprintPolicy& bp,
-           const std::vector<int>& river_idxs, float pos_w, float neg_w, float strat_w);
-  void terminal_or_leaf(int n, int p, const float* opp_reach, const BlueprintPolicy& bp,
-                        const std::vector<int>& river_idxs, float* out) const;
-  void eval_river_subtree(const std::vector<BlueprintRiverNode>& sub, int sn, int p, int ri,
-                          const float* opp_reach, const BlueprintPolicy& bp, float* out) const;
+  void cfr(int n, int p, const float* opp_reach, const std::vector<int>& river_idxs,
+           float pos_w, float neg_w, float strat_w);
+  void terminal_or_leaf(int n, int p, const float* opp_reach, const std::vector<int>& river_idxs,
+                        float* out) const;
+  void eval_river_subtree(const std::vector<BlueprintRiverNode>& sub,
+                          const std::vector<int>& sub_bp_idx, int sn, int p, int ri,
+                          const float* opp_reach, float* out) const;
   void eval_showdown_on_river(int ri, double pay, const float* opp_reach, float* out) const;
   void current_strategy(int n, float* out) const;
 
   std::vector<TreeNode> nodes_;
   std::vector<float> regret_, strat_sum_, sigma_;
   std::vector<std::vector<float>> val_, reach_;
-  mutable std::vector<float> tmp_sum_, tmp_masked_reach_, tmp_leaf_v_, sub_probs_;
+  mutable std::vector<float> tmp_sum_, tmp_masked_reach_, tmp_leaf_v_;
   mutable std::vector<std::vector<float>> sub_val_, sub_reach_;
+  std::vector<float> bp_strat_;  // flat table: ((bp_idx * bp_bucket_stride_) + bucket) * bp_action_stride_
+  size_t bp_bucket_stride_ = 0;
+  size_t bp_action_stride_ = 0;
   size_t num_active_ = 0;
   std::array<int16_t, kNumCombos> combo_to_active_{};
   std::vector<uint8_t> active_c0_, active_c1_;
