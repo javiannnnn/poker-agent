@@ -33,17 +33,21 @@ The blueprint strategy is trained with multi-threaded C++20 **External-Sampling 
   - `pk-watch` (an always-free `e2-micro` VM) monitors the run, automatically restarts `pk-train` after preemptions, snapshots checkpoints for evaluation, and sends Telegram progress updates.
 
 ### 3. Automated Evaluation & Exploitability Tracking
-- **Head-to-head snapshot battery (`pk-eval` / `cloud_eval.py`):** Evaluates snapshots against `small-v1`, heuristic baselines (`checkcall`, `potbet`, `equity`), and the previous snapshot over mirrored deals to track progression and convergence.
+- **Head-to-head snapshot battery (`pk-eval` / `cloud_eval.py`):** Evaluates snapshots against `small-v1`, heuristic baselines (`checkcall`, `potbet`, `equity`), the previous snapshot, and optional cross-run baselines (`EVAL_BASELINE`) over mirrored deals, with optional real-time search mode (`EVAL_SEARCH=1`), lazy per-opponent checkpoint pruning, `log.txt` match-level resumption across spot preemptions, and portable `-DPK_AVX2=ON` (`-O3 -mavx2 -mfma` + LTO) builds (`infra/eval_startup.sh`).
+- **Multi-threaded C++ match runner (`cpp/cfr/match.{h,cpp}`, `poker_agent.match`):** Runs mirrored deals across worker threads (`--threads 0` auto-detects CPU cores) sharing the read-only `BlueprintPolicy` in memory, with per-deal `SearchPolicy` cache resets and deterministic per-deal RNG seeding.
 - **Local Best Response (`lbr.py` / `pk-lbr`):** Implements Lisý & Bowling (2017) `LBR[fcpa]` to compute a lower bound on exploitability against the bot's exact 1,326-combo range on turn and river (`rounds 3-4`) or flop–river (`rounds 2-4`).
 - **Slumbot evaluation (`slumbot_eval.py`):** Plays sequential matches against Slumbot's public API with rate limiting and resumable JSONL hand logs.
 
 ### 4. Real-Time Subgame Solving at Inference (`SearchPolicy`)
 Once a blueprint converges within its abstraction, remaining exploitability comes from card bucketing and missing bet sizes. At play time, `SearchPolicy` (`cpp/cfr/search_policy.{h,cpp}`) layers exact-card search on top of the blueprint:
 - **Preflop & Flop:** Blueprint strategy with pseudo-harmonic off-tree bet translation (`translate_low_prob`).
-- **Turn (`TurnSolution`):** Depth-limited exact-card Discounted CFR on the turn with nested off-tree action insertion, evaluating river leaves using precomputed blueprint river-subtree continuation values.
+- **Turn (`TurnSolution`):** Depth-limited exact-card Discounted CFR on the turn with nested off-tree action insertion, evaluating river leaves using compact river-bucket remapping and lazily loaded blueprint river-subtree continuation values.
 - **River (`RiverSolution`):** Exact-card Discounted CFR solved to showdown using Bayesian ranges tracked from the real hand history, with nested off-tree action insertion.
+- **Zero-loss solver optimizations:** Street-root subgame caching (`has_off_tree()`) so on-tree turn/river decisions and turn-to-river range transitions reuse a single solve per street, zero-reach terminal/leaf shortcuts, zero-prob hero river-subtree pruning, and single-pass showdown sweeps.
 
-## Benchmarks (`large-lean-v1`)
+## Benchmarks
+
+### `large-lean-v1`
 
 Blueprint `large-lean-v1` (`large4k3k1k` × `large_lean`, ~3.63T MCCFR iterations over 50.3h on `c3d-highcpu-90`):
 
@@ -62,13 +66,28 @@ Blueprint `large-lean-v1` (`large4k3k1k` × `large_lean`, ~3.63T MCCFR iteration
 | River-only search (`RiverSolution`) | 4,000 | `+214.3 ± 77.0 bb/100` |
 | Turn + River search (`TurnSolution` + `RiverSolution`) | 2,000 | `+142.7 ± 129.7 bb/100` |
 
+### `large-lean-v2` (In Progress)
+
+Blueprint `large-lean-v2` (`large8k6k2k` × `large_lean`, `2.37B` infoset-actions, `29.3 GB`, training on `c3d-highcpu-60`; `851.7B` iterations logged at `37.4h / 135h` budget):
+
+**Head-to-head (blueprint-only snapshot `large-lean-v2-5`):**
+| Opponent | Hands | Win Rate |
+| :--- | :--- | :--- |
+| `large-lean-v1-3` blueprint (2 seeds pooled) | 1,000,000 | `+3.22 ± 2.14 bb/100` |
+| `small-v1` blueprint (2 seeds pooled) | 400,000 | `+14.53 ± 3.76 bb/100` |
+| `checkcall` heuristic | 20,000 | `+210.17 ± 23.52 bb/100` |
+| `potbet` heuristic | 20,000 | `+376.90 ± 77.82 bb/100` |
+| `equity` heuristic | 20,000 | `+125.23 ± 38.24 bb/100` |
+
+1M-hand progression vs `large-lean-v1-3` across `v2-1` → `v2-5`: `+1.67` → `+1.47` → `+1.78` → `+2.20` → **`+3.22 bb/100`**.
+
 ## Repository Layout
 
 ```text
 cpp/
   engine/        HUNL game state, hand evaluator, equity
   abstraction/   Card isomorphism, EHS/OCHS features, k-means bucketing
-  cfr/           Betting trees, MCCFR trainer, checkpoints, blueprint & search solvers
+  cfr/           Betting trees, MCCFR trainer, checkpoints, blueprint & search solvers, multi-threaded match runner
   bindings/      pybind11 `_pk` Python extension
   tools/         `pk_train`, `pk_build_abstraction`
   tests/         GoogleTest suite (`pk_tests`)
@@ -109,10 +128,10 @@ pytest
 
 ### Evaluate Locally
 ```bash
-# Head-to-head match
+# Head-to-head match (0 threads = auto-detect CPU cores)
 python -m poker_agent.match \
   --a blueprint:~/.cache/poker_agent/blueprints/small-v1@~/.cache/poker_agent/abstraction/small@small \
-  --b checkcall --deals 5000 --seed 1
+  --b checkcall --deals 5000 --seed 1 --threads 0
 
 # Local Best Response (LBR) exploitability check
 python -m poker_agent.lbr \
