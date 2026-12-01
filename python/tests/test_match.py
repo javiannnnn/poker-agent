@@ -55,3 +55,10 @@ def test_blueprint_spec_uses_env_defaults(monkeypatch):
 def test_blueprint_spec_overrides_abstraction_and_betting(monkeypatch):
     monkeypatch.delenv("PK_ABSTRACTION_DIR", raising=False)
     assert blueprint_args("blueprint:/bp@/abs/m1000@medium") == ("/bp", "/abs/m1000", "medium")
+
+
+def test_multithreaded_match_matches_single_thread():
+    r1 = play_mirrored(EquityBot(iters=100), CheckCallBot(), deals=200, seed=9, threads=1)
+    r4 = play_mirrored(EquityBot(iters=100), CheckCallBot(), deals=200, seed=9, threads=4)
+    assert r1 == r4
+    assert r4.bb_per_100 > 0

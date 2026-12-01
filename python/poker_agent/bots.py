@@ -106,6 +106,7 @@ class SearchBot(BlueprintBot):
     def __init__(self, blueprint_dir: str, abstraction_dir: str, betting: str = "small",
                  seed: int = 0, iterations: int = 200):
         super().__init__(blueprint_dir, abstraction_dir, betting, seed)
+        self.iterations = iterations
         self.blueprint = self.policy
         self.policy = _pk.SearchPolicy(self.blueprint, iterations=iterations)
 
