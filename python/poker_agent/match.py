@@ -16,7 +16,7 @@ import statistics
 from dataclasses import dataclass
 
 from poker_agent import _pk
-from poker_agent.bots import BOTS, BlueprintBot, Bot, Observation, SearchBot
+from poker_agent.bots import BOTS, BlueprintBot, Bot, CheckCallBot, EquityBot, Observation, PotBetBot, SearchBot
 from poker_agent.notify import Telegram
 
 BIG_BLIND = 100
@@ -44,7 +44,27 @@ def play_deal(a: Bot, b: Bot, a_seat: int, cards: list[int]) -> int:
     return st.net_chips(a_seat, holes[a_seat], holes[1 - a_seat], board)
 
 
-def play_mirrored(a: Bot, b: Bot, deals: int, seed: int) -> MatchResult:
+def _to_cpp_spec(bot: Bot) -> _pk.MatchBotSpec | None:
+    if isinstance(bot, SearchBot):
+        return _pk.MatchBotSpec.search(bot.blueprint, bot.iterations, bot._seed)
+    if isinstance(bot, BlueprintBot):
+        return _pk.MatchBotSpec.blueprint(bot.policy, bot._seed)
+    if isinstance(bot, CheckCallBot):
+        return _pk.MatchBotSpec.checkcall()
+    if isinstance(bot, PotBetBot):
+        return _pk.MatchBotSpec.potbet()
+    if isinstance(bot, EquityBot):
+        return _pk.MatchBotSpec.equity(bot.threshold, bot.iters, bot._seed)
+    return None
+
+
+def play_mirrored(a: Bot, b: Bot, deals: int, seed: int, threads: int = 0) -> MatchResult:
+    sa, sb = _to_cpp_spec(a), _to_cpp_spec(b)
+    if sa is not None and sb is not None:
+        n_threads = threads if threads > 0 else (os.cpu_count() or 1)
+        r = _pk.play_mirrored(sa, sb, deals, seed, n_threads)
+        return MatchResult(deals=r["deals"], a_chips=r["a_chips"],
+                           bb_per_100=r["bb_per_100"], ci95=r["ci95"])
     rng = random.Random(seed)
     pair_bb = []
     for _ in range(deals):
@@ -80,10 +100,11 @@ def main() -> None:
     p.add_argument("--b", required=True)
     p.add_argument("--deals", type=int, default=10000)
     p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--threads", type=int, default=0, help="worker threads for C++ bots (0 = auto)")
     p.add_argument("--notify", metavar="CONFIG", help="also send the result to Telegram "
                    "(TELEGRAM_TOKEN / TELEGRAM_CHAT_ID from this config.env or the environment)")
     args = p.parse_args()
-    r = play_mirrored(make_bot(args.a), make_bot(args.b), args.deals, args.seed)
+    r = play_mirrored(make_bot(args.a), make_bot(args.b), args.deals, args.seed, threads=args.threads)
     line = (f"{args.a} vs {args.b}: {r.bb_per_100:+.2f} ± {r.ci95:.2f} bb/100 "
             f"over {2 * r.deals} hands ({r.a_chips:+d} chips)")
     print(line, flush=True)
