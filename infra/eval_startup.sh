@@ -42,8 +42,8 @@ if ! ls "$SRC"/python/poker_agent/_pk*.so >/dev/null 2>&1; then
   rm -rf "$SRC" && mkdir -p "$SRC"
   gcloud storage cp "gs://$BUCKET/src/src-$SHA.tar.gz" /tmp/src.tar.gz
   tar -xzf /tmp/src.tar.gz -C "$SRC"
-  # No PK_NATIVE: an e2 VM can come back on another CPU platform after a stop/start.
-  cmake -S "$SRC" -B "$SRC/build" -G Ninja -DCMAKE_BUILD_TYPE=Release
+  # Use portable AVX2+FMA+LTO instead of -march=native: an e2 VM can switch CPU platforms across stop/start.
+  cmake -S "$SRC" -B "$SRC/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DPK_AVX2=ON
   cmake --build "$SRC/build" --target _pk
 fi
 for a in "$ABS" small; do
