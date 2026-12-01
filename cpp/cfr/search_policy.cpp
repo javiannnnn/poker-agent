@@ -119,23 +119,29 @@ Range SearchPolicy::river_ranges(const HandState& real, const Card board[5]) con
 
 SearchPolicy::Solved SearchPolicy::solved(const HandState& real, const Card board[5]) const {
   const std::string hist = real.action_string();
-  const std::string key = board_key(board, 5) + hist;
+  const std::string bkey = board_key(board, 5);
+  const std::string hist_key = bkey + hist;
   const std::vector<Action> all = actions_of(hist);
   HandState root(real.config());
   size_t i = 0;
   while (i < all.size() && root.street() < 3) root.apply(all[i++]);
   const std::vector<Action> path(all.begin() + static_cast<long>(i), all.end());
+  const std::string root_key = bkey + root.action_string();
   std::shared_ptr<const RiverSolution> sol;
   {
     std::lock_guard<std::mutex> lock(mu_);
-    if (auto it = cache_.find(key); it != cache_.end()) sol = it->second;
+    if (auto it = cache_.find(hist_key); it != cache_.end()) {
+      sol = it->second;
+    } else if (auto rit = cache_.find(root_key); rit != cache_.end() && rit->second->find(path) >= 0) {
+      sol = rit->second;
+    }
   }
   if (!sol) {
     sol = std::make_shared<const RiverSolution>(
         RiverSolution::solve(root, board, river_ranges(real, board), path, cfg_));
     std::lock_guard<std::mutex> lock(mu_);
     if (cache_.size() > kMaxCache) cache_.clear();
-    cache_[key] = sol;
+    cache_[sol->has_off_tree() ? hist_key : root_key] = sol;
   }
   const int node = sol->find(path);
   if (node < 0) throw std::logic_error("river path missing from solved tree");
@@ -144,23 +150,30 @@ SearchPolicy::Solved SearchPolicy::solved(const HandState& real, const Card boar
 
 SearchPolicy::SolvedTurn SearchPolicy::solved_turn(const HandState& real, const Card board[4]) const {
   const std::string hist = real.action_string();
-  const std::string key = board_key(board, 4) + hist;
+  const std::string bkey = board_key(board, 4);
+  const std::string hist_key = bkey + hist;
   const std::vector<Action> all = actions_of(hist);
   HandState root(real.config());
   size_t i = 0;
   while (i < all.size() && root.street() < 2) root.apply(all[i++]);
   const std::vector<Action> path(all.begin() + static_cast<long>(i), all.end());
+  const std::string root_key = bkey + root.action_string();
   std::shared_ptr<const TurnSolution> sol;
   {
     std::lock_guard<std::mutex> lock(mu_);
-    if (auto it = turn_cache_.find(key); it != turn_cache_.end()) sol = it->second;
+    if (auto it = turn_cache_.find(hist_key); it != turn_cache_.end()) {
+      sol = it->second;
+    } else if (auto rit = turn_cache_.find(root_key);
+               rit != turn_cache_.end() && rit->second->find(path) >= 0) {
+      sol = rit->second;
+    }
   }
   if (!sol) {
     sol = std::make_shared<const TurnSolution>(
         TurnSolution::solve(root, board, turn_ranges(real, board), path, bp_, turn_cfg_));
     std::lock_guard<std::mutex> lock(mu_);
     if (turn_cache_.size() > kMaxCache) turn_cache_.clear();
-    turn_cache_[key] = sol;
+    turn_cache_[sol->has_off_tree() ? hist_key : root_key] = sol;
   }
   const int node = sol->find(path);
   if (node < 0) throw std::logic_error("turn path missing from solved tree");

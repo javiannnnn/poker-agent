@@ -67,6 +67,9 @@ def test_battery_sizes():
     assert len(battery("s", "p")) == 7
     b = battery("s", "p", "f")
     assert [(m.b, m.seed) for m in b[-2:]] == [("f", 1), ("f", 2)]
+    b2 = battery("s", "p", "f", ["e1", "e2"])
+    assert len(b2) == 13
+    assert [(m.b, m.deals, m.seed) for m in b2[-4:]] == [("e1", 250_000, 1), ("e1", 250_000, 2), ("e2", 250_000, 1), ("e2", 250_000, 2)]
 
 
 def test_pending_skips_results_and_failed():
@@ -179,3 +182,18 @@ def test_search_run_plays_its_snapshot_with_the_search_bot(tmp_path):
     assert "slumbot/r-search/DONE" in st.files
     job.prune(set())
     assert not (tmp_path / "blueprints" / "r-search").exists()
+
+
+def test_evaluate_resumes_from_partial_log(tmp_path):
+    st = FakeStore({
+        **snaps("r"),
+        "evals/r/attempts": "2\n",
+        "evals/r/log.txt": "seed 1: cached1\nseed 2: cached2\n",
+    })
+    job, _ = make_eval(tmp_path, st, played := [])
+    assert job.run_all() == 1
+    assert len(played) == 3  # 5 total matches minus 2 already in log.txt
+    assert st.files["evals/r/attempts"].strip() == "1"
+    res = st.files["evals/r/results.txt"].splitlines()
+    assert len(res) == 5
+    assert res[:2] == ["seed 1: cached1", "seed 2: cached2"]

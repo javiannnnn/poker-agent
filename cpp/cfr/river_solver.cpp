@@ -133,6 +133,7 @@ void RiverSolution::build(const HandState& st, int raises, const std::vector<Act
   if (forced && std::none_of(acts.begin(), acts.end(), [&](const Action& a) { return same(a, path[depth]); })) {
     if (!HandState(st).apply(path[depth])) throw std::invalid_argument("illegal action on river path");
     acts.push_back(path[depth]);
+    has_off_tree_ = true;
   }
   nodes_[id].actions = acts;
   for (const Action& a : acts) {
@@ -175,6 +176,14 @@ void RiverSolution::terminal(int n, int p, const float* opp_reach, float* v) con
   const auto& node = nodes_[n];
   const int m = static_cast<int>(num_active_);
   std::fill(v, v + m, 0.0f);
+  bool any_reach = false;
+  for (int k = 0; k < m; ++k) {
+    if (opp_reach[k] > 0.0f) {
+      any_reach = true;
+      break;
+    }
+  }
+  if (!any_reach) return;
   if (node.folder >= 0) {
     Blockers b;
     for (int k = 0; k < m; ++k) b.add(active_c0_[k], active_c1_[k], opp_reach[k]);
@@ -183,25 +192,30 @@ void RiverSolution::terminal(int n, int p, const float* opp_reach, float* v) con
       v[k] = static_cast<float>(pay * b.compatible(active_c0_[k], active_c1_[k], opp_reach[k]));
     return;
   }
-  // Showdown: contributions are equal. Sweep groups of equal rank upward (weaker sums),
-  // then downward (stronger sums).
+  // Showdown: contributions are equal. Single-pass sweep using below/tied/total_all.
   const double pay = node.contrib[p];
+  Blockers total_all;
+  for (int i = 0; i < m; ++i) {
+    if (opp_reach[i] > 0.0f) total_all.add(active_c0_[i], active_c1_[i], opp_reach[i]);
+  }
   Blockers below;
   for (int i = 0; i < m;) {
     int j = i;
     while (j < m && active_rank_[j] == active_rank_[i]) ++j;
-    for (int q = i; q < j; ++q)
-      v[q] += static_cast<float>(pay * below.compatible(active_c0_[q], active_c1_[q], 0));
-    for (int q = i; q < j; ++q) below.add(active_c0_[q], active_c1_[q], opp_reach[q]);
-    i = j;
-  }
-  Blockers above;
-  for (int i = m; i > 0;) {
-    int j = i;
-    while (j > 0 && active_rank_[j - 1] == active_rank_[i - 1]) --j;
-    for (int q = j; q < i; ++q)
-      v[q] -= static_cast<float>(pay * above.compatible(active_c0_[q], active_c1_[q], 0));
-    for (int q = j; q < i; ++q) above.add(active_c0_[q], active_c1_[q], opp_reach[q]);
+    Blockers tied;
+    for (int q = i; q < j; ++q) {
+      if (opp_reach[q] > 0.0f) tied.add(active_c0_[q], active_c1_[q], opp_reach[q]);
+    }
+    for (int q = i; q < j; ++q) {
+      const uint8_t c0 = active_c0_[q], c1 = active_c1_[q];
+      const double w_below = below.compatible(c0, c1, 0);
+      const double w_tied = tied.compatible(c0, c1, opp_reach[q]);
+      const double w_total = total_all.compatible(c0, c1, opp_reach[q]);
+      v[q] += static_cast<float>(pay * (2.0 * w_below + w_tied - w_total));
+    }
+    for (int q = i; q < j; ++q) {
+      if (opp_reach[q] > 0.0f) below.add(active_c0_[q], active_c1_[q], opp_reach[q]);
+    }
     i = j;
   }
 }

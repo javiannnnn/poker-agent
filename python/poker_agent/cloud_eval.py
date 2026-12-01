@@ -53,14 +53,21 @@ def summarize_eval(name: str, results_text: str) -> str:
 
 class CloudEval:
     def __init__(self, store, run: str, data: Path, abs_name: str, betting: str, send, play,
-                 play_slumbot=None, sleep=time.sleep, send_photo=None):
+                 play_slumbot=None, sleep=time.sleep, send_photo=None, baseline: str | None = None,
+                 search: bool = False):
         self.store, self.run, self.data, self.send, self.play = store, run, Path(data), send, play
         self.play_slumbot, self.sleep, self.send_photo = play_slumbot, sleep, send_photo
         self.abs_dir, self.betting = self.data / "abstraction" / abs_name, betting
-        self.small = f"blueprint:{self.data}/blueprints/small-v1@{self.data}/abstraction/small@small"
+        self.kind = "search" if search else "blueprint"
+        self.small = f"{self.kind}:{self.data}/blueprints/small-v1@{self.data}/abstraction/small@small"
+        self.baselines = [tuple(b.strip().split("@", 2)) for b in (baseline or "").split(",") if b.strip()]
 
     def spec(self, name: str) -> str:
-        return f"blueprint:{self.data}/blueprints/{name}@{self.abs_dir}@{self.betting}"
+        return f"{self.kind}:{self.data}/blueprints/{name}@{self.abs_dir}@{self.betting}"
+
+    def baseline_spec(self, b: tuple[str, str, str]) -> str:
+        snap, abs_name, betting = b
+        return f"{self.kind}:{self.data}/blueprints/{snap}@{self.data}/abstraction/{abs_name}@{betting}"
 
     def fetch(self, name: str) -> None:
         name = snapshot_of(name)
@@ -71,8 +78,14 @@ class CloudEval:
             self.store.download(f"snapshots/{name}/checkpoint.bin", str(tmp))
             os.replace(tmp, dest)
 
+    def fetch_abs(self, abs_name: str) -> None:
+        dest = self.data / "abstraction" / abs_name
+        if not (dest / "meta.json").exists():
+            dest.mkdir(parents=True, exist_ok=True)
+            self.store.download_dir(f"abstraction/{abs_name}", str(dest))
+
     def prune(self, keep: set[str]) -> None:
-        """Snapshots are 5.6 GB each: keep only the ones the next evaluation needs."""
+        """Keep only the checkpoints the next evaluation (or active Slumbot run) needs."""
         keep = keep | {"small-v1"} | {snapshot_of(n) for n in active(self.store)}  # don't re-download a Slumbot run's bot
         for d in (self.data / "blueprints").glob("*"):
             if d.name not in keep:
@@ -91,24 +104,53 @@ class CloudEval:
 
     def evaluate(self, name: str) -> None:
         names = self.store.ls("snapshots/")
+        bases = [b for b in self.baselines if b[0] != name]
+        base_snaps = [b[0] for b in bases]
         prev = previous(self.run, names, name)
+        if prev in base_snaps:
+            prev = None
         first = self.run if name == f"{self.run}-final" and self.run in names else None
-        if first == prev:
+        if first in (prev, *base_snaps):
             first = None
-        self.prune({name, prev, first} - {None})
+        self.prune({name})
         self.send(f"[eval] {name}: starting on the eval VM"
-                  + (f" (vs {prev})" if prev else "") + (f" (and vs {first})" if first else ""))
-        for n in (name, prev, first):
-            if n:
-                self.fetch(n)
-        matches = battery(self.small, self.spec(prev) if prev else None,
-                          self.spec(first) if first else None)
-        lines = []
+                  + (f" (vs {prev})" if prev else "") + (f" (and vs {first})" if first else "")
+                  + (f" (and vs {', '.join(base_snaps)})" if base_snaps else ""))
+        self.fetch(name)
+        for _, abs_name, _ in bases:
+            self.fetch_abs(abs_name)
+        only_base = self.store.exists(f"snapshots/{name}/baseline_only")
+        if only_base:
+            matches = [m for b in bases for m in (
+                battery(self.small, None, None, [self.baseline_spec(b)])[-2:]
+            )]
+        else:
+            matches = battery(self.small, self.spec(prev) if prev else None,
+                              self.spec(first) if first else None,
+                              [self.baseline_spec(b) for b in bases])
+        prev_log = self.store.cat(f"evals/{name}/log.txt") or ""
+        existing_lines = [ln for ln in prev_log.splitlines() if ln.strip()]
+        if existing_lines and len(existing_lines) <= len(matches) and all("FAILED (" not in ln for ln in existing_lines):
+            lines = existing_lines
+            if len(lines) < len(matches):
+                self.send(f"[eval] {name}: resuming from match {len(lines) + 1}/{len(matches)}")
+        else:
+            lines = []
+        resumed_count = len(lines)
         for i, m in enumerate(matches, 1):
+            if i <= resumed_count:
+                continue
+            if m.b.startswith(("blueprint:", "search:")):
+                opp = Path(m.b.split(":", 1)[1].split("@", 1)[0]).name
+                if opp != "small-v1":
+                    self.prune({name, opp})
+                    self.fetch(opp)
             result = self.play(self.spec(name), m)
             short = result.replace(f"{self.data}/blueprints/", "").replace(f"{self.data}/abstraction/", "")
             lines.append(f"seed {m.seed}: {short}")
             self.store.write(f"evals/{name}/log.txt", "\n".join(lines) + "\n")
+            if resumed_count > 0 and "FAILED (" not in short:
+                self.store.write(f"evals/{name}/attempts", "1\n")
             self.send(f"[eval] {name} ({i}/{len(matches)})\nseed {m.seed}: {short}")
         body = "\n".join(lines) + "\n"
         self.store.write(f"evals/{name}/results.txt", body)
@@ -180,7 +222,9 @@ def main() -> None:
     e = read_env(args.config)
     tg = Telegram.from_config(args.config)
     job = CloudEval(Store(e["PROJECT"], e["BUCKET"]), e["RUN"], args.data, e["ABS"], e["BETTING"],
-                    tg.send, play_match, play_slumbot, send_photo=tg.send_photo)
+                    tg.send, play_match, play_slumbot, send_photo=tg.send_photo,
+                    baseline=e.get("EVAL_BASELINE") or None,
+                    search=e.get("EVAL_SEARCH", "").lower() in ("1", "true", "yes"))
     try:
         n = job.run_all()
     except Exception as ex:  # noqa: BLE001 - report, then let the VM power off

@@ -53,6 +53,7 @@ class RiverSolution {
   double exploitability() const;
   size_t num_nodes() const { return nodes_.size(); }
   size_t num_active() const { return num_active_; }
+  bool has_off_tree() const { return has_off_tree_; }
   std::vector<RiverActionStats> action_stats(int node, int combo, int big_blind) const;
   std::vector<RiverChildSummary> child_summaries(int node) const;
 
@@ -85,6 +86,7 @@ class RiverSolution {
   std::vector<uint8_t> active_c0_, active_c1_;
   std::vector<uint32_t> active_rank_;
   std::array<std::vector<float>, 2> compact_range_;
+  bool has_off_tree_ = false;
 };
 
 }  // namespace pk

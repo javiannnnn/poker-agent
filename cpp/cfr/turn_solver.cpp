@@ -135,21 +135,28 @@ TurnSolution TurnSolution::solve(const HandState& root, const Card board[4], con
     }
   }
 
-  s.bp_bucket_stride_ = static_cast<size_t>(max_bucket) + 1;
+  s.bp_bucket_stride_ = 0;
   s.bp_action_stride_ = max_sub_actions;
   if (!local_bp_nodes.empty()) {
-    std::vector<uint8_t> seen_bucket(s.bp_bucket_stride_, 0);
+    std::vector<uint8_t> seen_bucket(static_cast<size_t>(max_bucket) + 1, 0);
     for (const auto& rd : s.river_cards_)
       for (size_t idx = 0; idx < m; ++idx)
         if (!rd.clashes[idx]) seen_bucket[rd.bucket[idx]] = 1;
-    s.bp_strat_.assign(local_bp_nodes.size() * s.bp_bucket_stride_ * s.bp_action_stride_, 0.0f);
-    for (size_t li = 0; li < local_bp_nodes.size(); ++li) {
-      const uint32_t bpn = local_bp_nodes[li];
-      for (size_t b = 0; b < s.bp_bucket_stride_; ++b) {
-        if (!seen_bucket[b]) continue;
-        float* dst = &s.bp_strat_[(li * s.bp_bucket_stride_ + b) * s.bp_action_stride_];
-        bp.average_strategy_into(bpn, static_cast<uint16_t>(b), dst);
-      }
+    std::vector<uint16_t> bucket_to_local(seen_bucket.size(), 0);
+    for (size_t b = 0; b < seen_bucket.size(); ++b) {
+      if (!seen_bucket[b]) continue;
+      bucket_to_local[b] = static_cast<uint16_t>(s.local_buckets_.size());
+      s.local_buckets_.push_back(static_cast<uint16_t>(b));
+    }
+    for (auto& rd : s.river_cards_)
+      for (size_t idx = 0; idx < m; ++idx)
+        if (!rd.clashes[idx]) rd.bucket[idx] = bucket_to_local[rd.bucket[idx]];
+    s.bp_ = &bp;
+    s.local_bp_nodes_ = std::move(local_bp_nodes);
+    s.bp_bucket_stride_ = s.local_buckets_.size();
+    if (s.bp_bucket_stride_ > 0) {
+      s.bp_strat_.assign(s.local_bp_nodes_.size() * s.bp_bucket_stride_ * s.bp_action_stride_, 0.0f);
+      s.bp_node_loaded_.assign(s.local_bp_nodes_.size(), 0);
     }
   }
 
@@ -183,7 +190,21 @@ TurnSolution TurnSolution::solve(const HandState& root, const Card board[4], con
   for (auto* v : {&s.val_, &s.reach_, &s.sub_val_, &s.sub_reach_})
     std::vector<std::vector<float>>().swap(*v);
   std::vector<RiverCardData>().swap(s.river_cards_);
+  std::vector<uint32_t>().swap(s.local_bp_nodes_);
+  std::vector<uint16_t>().swap(s.local_buckets_);
+  std::vector<uint8_t>().swap(s.bp_node_loaded_);
+  s.bp_ = nullptr;
   return s;
+}
+
+void TurnSolution::ensure_bp_node(int li) const {
+  if (bp_node_loaded_[li]) return;
+  const uint32_t bpn = local_bp_nodes_[li];
+  for (size_t ub = 0; ub < bp_bucket_stride_; ++ub) {
+    float* dst = &bp_strat_[(static_cast<size_t>(li) * bp_bucket_stride_ + ub) * bp_action_stride_];
+    bp_->average_strategy_into(bpn, local_buckets_[ub], dst);
+  }
+  bp_node_loaded_[li] = 1;
 }
 
 void TurnSolution::build(const HandState& st, int raises, const std::vector<Action>& path,
@@ -225,6 +246,7 @@ void TurnSolution::build(const HandState& st, int raises, const std::vector<Acti
     if (!HandState(st).apply(path[depth]))
       throw std::invalid_argument("illegal action on turn path");
     acts.push_back(path[depth]);
+    has_off_tree_ = true;
   }
   nodes_[id].actions = acts;
   for (const Action& a : acts) {
@@ -294,35 +316,32 @@ void TurnSolution::eval_showdown_on_river(int ri, double pay, const float* opp_r
   const RiverCardData& rd = river_cards_[ri];
   const auto& order = rd.order;
   const int ord_n = static_cast<int>(order.size());
+  Blockers total_all;
+  for (int i = 0; i < ord_n; ++i) {
+    const int idx = order[i];
+    if (opp_reach[idx] > 0.0f) total_all.add(active_c0_[idx], active_c1_[idx], opp_reach[idx]);
+  }
   Blockers below;
   for (int i = 0; i < ord_n;) {
     int j = i;
     const uint32_t rk = rd.rank[order[i]];
     while (j < ord_n && rd.rank[order[j]] == rk) ++j;
+    Blockers tied;
     for (int q = i; q < j; ++q) {
       const int idx = order[q];
-      out[idx] += static_cast<float>(
-          pay * below.compatible(active_c0_[idx], active_c1_[idx], 0));
+      if (opp_reach[idx] > 0.0f) tied.add(active_c0_[idx], active_c1_[idx], opp_reach[idx]);
     }
     for (int q = i; q < j; ++q) {
       const int idx = order[q];
-      below.add(active_c0_[idx], active_c1_[idx], opp_reach[idx]);
+      const uint8_t c0 = active_c0_[idx], c1 = active_c1_[idx];
+      const double w_below = below.compatible(c0, c1, 0);
+      const double w_tied = tied.compatible(c0, c1, opp_reach[idx]);
+      const double w_total = total_all.compatible(c0, c1, opp_reach[idx]);
+      out[idx] += static_cast<float>(pay * (2.0 * w_below + w_tied - w_total));
     }
-    i = j;
-  }
-  Blockers above;
-  for (int i = ord_n; i > 0;) {
-    int j = i;
-    const uint32_t rk = rd.rank[order[i - 1]];
-    while (j > 0 && rd.rank[order[j - 1]] == rk) --j;
-    for (int q = j; q < i; ++q) {
+    for (int q = i; q < j; ++q) {
       const int idx = order[q];
-      out[idx] -= static_cast<float>(
-          pay * above.compatible(active_c0_[idx], active_c1_[idx], 0));
-    }
-    for (int q = j; q < i; ++q) {
-      const int idx = order[q];
-      above.add(active_c0_[idx], active_c1_[idx], opp_reach[idx]);
+      if (opp_reach[idx] > 0.0f) below.add(active_c0_[idx], active_c1_[idx], opp_reach[idx]);
     }
     i = j;
   }
@@ -354,9 +373,20 @@ void TurnSolution::eval_river_subtree(const std::vector<BlueprintRiverNode>& sub
   }
 
   const int na = static_cast<int>(node.children.size());
-  const size_t bp_base = static_cast<size_t>(sub_bp_idx[sn]) * bp_bucket_stride_;
+  const int bp_idx = sub_bp_idx[sn];
+  ensure_bp_node(bp_idx);
+  const size_t bp_base = static_cast<size_t>(bp_idx) * bp_bucket_stride_;
   if (node.player == p) {
+    uint64_t hero_mask = 0;
+    for (int k = 0; k < m; ++k) {
+      if (rd.clashes[k]) continue;
+      const float* probs = &bp_strat_[(bp_base + rd.bucket[k]) * bp_action_stride_];
+      for (int a = 0; a < na; ++a) {
+        if (probs[a] > 0.0f && a < 64) hero_mask |= (1ULL << a);
+      }
+    }
     for (int a = 0; a < na; ++a) {
+      if (a < 64 && !(hero_mask & (1ULL << a))) continue;
       const int ch = node.children[a];
       eval_river_subtree(sub, sub_bp_idx, ch, p, ri, opp_reach, sub_val_[ch].data());
     }
@@ -364,7 +394,9 @@ void TurnSolution::eval_river_subtree(const std::vector<BlueprintRiverNode>& sub
       if (rd.clashes[k]) continue;
       const float* probs = &bp_strat_[(bp_base + rd.bucket[k]) * bp_action_stride_];
       double acc = 0.0;
-      for (int a = 0; a < na; ++a) acc += probs[a] * sub_val_[node.children[a]][k];
+      for (int a = 0; a < na; ++a) {
+        if (probs[a] > 0.0f) acc += probs[a] * sub_val_[node.children[a]][k];
+      }
       out[k] = static_cast<float>(acc);
     }
     return;
@@ -401,6 +433,14 @@ void TurnSolution::terminal_or_leaf(int n, int p, const float* opp_reach,
   const auto& node = nodes_[n];
   const int m = static_cast<int>(num_active_);
   std::fill(v, v + m, 0.0f);
+  bool any_reach = false;
+  for (int k = 0; k < m; ++k) {
+    if (opp_reach[k] > 0.0f) {
+      any_reach = true;
+      break;
+    }
+  }
+  if (!any_reach) return;
 
   if (node.folder >= 0) {
     Blockers b;
@@ -419,7 +459,13 @@ void TurnSolution::terminal_or_leaf(int n, int p, const float* opp_reach,
   float* tmp_v = tmp_leaf_v_.data();
   for (int ri : river_idxs) {
     const RiverCardData& rd = river_cards_[ri];
-    for (int k = 0; k < m; ++k) masked_reach[k] = rd.clashes[k] ? 0.0f : opp_reach[k];
+    bool river_any = false;
+    for (int k = 0; k < m; ++k) {
+      const float r = rd.clashes[k] ? 0.0f : opp_reach[k];
+      masked_reach[k] = r;
+      river_any |= (r > 0.0f);
+    }
+    if (!river_any) continue;
     if (node.is_river_leaf) {
       eval_river_subtree(node.river_sub, node.river_sub_bp_idx, 0, p, ri, masked_reach, tmp_v);
     } else {

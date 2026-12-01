@@ -1,0 +1,149 @@
+@import "tailwindcss";
+
+:root {
+  --bg: #07080A;
+  --surface: #0C0E12;
+  --ink: #F2F4F7;
+  --ink-dim: rgba(242, 244, 247, 0.62);
+  --ink-muted: rgba(242, 244, 247, 0.42);
+  --hairline: rgba(255, 255, 255, 0.08);
+  --accent: #F5C400;
+  --accent-mid: rgba(245, 196, 0, 0.50);
+  --passive: #2E3846;
+  --fold: #14171D;
+  --allin: #E6ECF5;
+}
+
+@theme inline {
+  --color-background: var(--bg);
+  --color-foreground: var(--ink);
+  --font-sans: var(--font-sans), "Bahnschrift", "Segoe UI Variable Text", sans-serif;
+  --font-display: var(--font-display), "Bahnschrift", "Segoe UI Variable Display", sans-serif;
+}
+
+body {
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-sans), "Bahnschrift", "Segoe UI Variable Text", sans-serif;
+}
+
+.font-display {
+  font-family: var(--font-display), "Bahnschrift", "Segoe UI Variable Display", sans-serif;
+  letter-spacing: -0.02em;
+}
+
+.num {
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes card-deal {
+  0% {
+    opacity: 0;
+    transform: translateY(-14px) scale(0.92);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes chip-pop {
+  0% {
+    opacity: 0;
+    transform: scale(0.86) translateY(4px);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes panel-enter {
+  0% {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-card-deal {
+  animation: card-deal 340ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-chip-pop {
+  animation: chip-pop 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-panel-enter {
+  animation: panel-enter 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Custom sleek range slider */
+input[type="range"].poker-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 6px;
+  border-radius: 3px;
+  background: #1b2522;
+  outline: none;
+}
+
+input[type="range"].poker-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 3px;
+  background: #F5C400;
+  border: 2px solid #07080A;
+  box-shadow: 0 2px 8px rgba(245, 196, 0, 0.35);
+  cursor: pointer;
+  transition: transform 140ms ease, background-color 140ms ease;
+}
+
+input[type="range"].poker-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.1);
+}
+
+input[type="range"].poker-slider::-moz-range-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 3px;
+  background: #F5C400;
+  border: 2px solid #07080A;
+  cursor: pointer;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: #07080A;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #232830;
+  border-radius: 2px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #353d49;
+}
+
+*:focus-visible {
+  outline: 2px solid #F5C400;
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-card-deal,
+  .animate-chip-pop,
+  .animate-panel-enter {
+    animation: none !important;
+  }
+}
