@@ -23,14 +23,19 @@ class Match:
     seed: int
 
 
-def battery(small_spec: str, prev_spec: str | None, first_spec: str | None = None) -> list[Match]:
-    """small-v1 ×2 seeds, the baselines, the previous snapshot ×2, and the first snapshot ×2
-    (used for the final checkpoint, the comparison most likely to show improvement)."""
+def battery(small_spec: str, prev_spec: str | None, first_spec: str | None = None,
+            extra_specs: list[str] | str | None = None) -> list[Match]:
+    """small-v1 ×2 seeds, the baselines, the previous snapshot ×2, the first snapshot ×2
+    (used for the final checkpoint), and optional extra baselines ×2 (250k deals = 500k hands each)."""
     ms = [Match(small_spec, 100_000, 1), Match(small_spec, 100_000, 2),
           Match("checkcall", 10_000, 1), Match("potbet", 10_000, 1), Match("equity", 10_000, 1)]
     for spec in (prev_spec, first_spec):
         if spec:
             ms += [Match(spec, 100_000, 1), Match(spec, 100_000, 2)]
+    extras = [extra_specs] if isinstance(extra_specs, str) else list(extra_specs or ())
+    for spec in extras:
+        if spec:
+            ms += [Match(spec, 250_000, 1), Match(spec, 250_000, 2)]
     return ms
 
 
@@ -107,6 +112,9 @@ class Store:
 
     def download(self, path: str, local: str) -> None:
         self._g("storage", "cp", f"gs://{self.bucket}/{path}", local)
+
+    def download_dir(self, prefix: str, local_dir: str) -> None:
+        self._g("storage", "cp", "-r", f"gs://{self.bucket}/{prefix.rstrip('/')}/*", local_dir)
 
     def rm(self, prefix: str) -> None:
         self._g("storage", "rm", "-r", f"gs://{self.bucket}/{prefix}", check=False)

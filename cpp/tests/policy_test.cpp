@@ -253,3 +253,27 @@ TEST(Policy, TranslatedRangeProbsBlendsOffTreeBets) {
   EXPECT_EQ(exact_sum, 0.0);
   EXPECT_GT(blended_sum, 0.0);
 }
+
+TEST(Policy, InspectAndRolloutActionEvs) {
+  HandState st;
+  ASSERT_TRUE(st.apply({Action::Bet, 500}));  // off-tree bet between 300 and all-in
+  const auto hole = parse_cards("AsKs");
+  const auto info = policy().inspect(st, hole.data(), nullptr);
+  EXPECT_TRUE(info.translation.triggered);
+  EXPECT_EQ(info.translation.real_token, "b500");
+  EXPECT_FALSE(info.probs.empty());
+
+  const std::vector<float> uniform(kNumCombos, 1.0f);
+  const auto evs = policy().rollout_action_evs(st, hole.data(), nullptr, uniform, 80, 42);
+  EXPECT_EQ(evs.size(), info.probs.size());
+  bool saw_fold = false;
+  for (const auto& r : evs) {
+    if (r.action.kind == Action::Fold) {
+      saw_fold = true;
+      EXPECT_DOUBLE_EQ(r.ev_bb, 0.0);
+    }
+    EXPECT_GE(r.win_pct, 0.0);
+    EXPECT_LE(r.win_pct, 100.0);
+  }
+  EXPECT_TRUE(saw_fold);
+}

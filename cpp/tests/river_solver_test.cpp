@@ -192,3 +192,21 @@ TEST(SearchPolicy, OffTreeTurnBetUpdatesRiverRanges) {
   for (int k = 0; k < kNumCombos; ++k) diff += std::fabs(r_kk[0][k] - r_off[0][k]);
   EXPECT_GT(diff, 1e-4);
 }
+
+TEST(SearchPolicy, InspectRiverExposesEvsAndChildSummaries) {
+  RiverSolverConfig sc;
+  sc.iterations = 30;
+  const SearchPolicy sp(tiny_blueprint(), sc);
+  const auto board = parse_cards("Ah9d6c3s2d");
+  const auto hole = parse_cards("KsQs");
+  const HandState st = river_state("b300c/kb200c/kk/");
+  const auto ranges = sp.bayesian_ranges(st, board.data());
+  EXPECT_EQ(ranges[0].size(), kNumCombos);
+  EXPECT_EQ(ranges[1].size(), kNumCombos);
+
+  const auto insp = sp.inspect_river(st, hole.data(), board.data());
+  EXPECT_EQ(insp.iterations, 30);
+  EXPECT_GT(insp.num_nodes, 0u);
+  EXPECT_FALSE(insp.actions.empty());
+  EXPECT_FALSE(insp.child_summaries.empty());
+}

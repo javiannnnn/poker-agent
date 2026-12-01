@@ -32,6 +32,7 @@ class TurnSolution {
   float prob(int node, int action, int combo) const;
   size_t num_nodes() const { return nodes_.size(); }
   size_t num_active() const { return num_active_; }
+  bool has_off_tree() const { return has_off_tree_; }
 
  private:
   struct TreeNode {
@@ -65,13 +66,18 @@ class TurnSolution {
                           const float* opp_reach, float* out) const;
   void eval_showdown_on_river(int ri, double pay, const float* opp_reach, float* out) const;
   void current_strategy(int n, float* out) const;
+  void ensure_bp_node(int li) const;
 
   std::vector<TreeNode> nodes_;
   std::vector<float> regret_, strat_sum_, sigma_;
   std::vector<std::vector<float>> val_, reach_;
   mutable std::vector<float> tmp_sum_, tmp_masked_reach_, tmp_leaf_v_;
   mutable std::vector<std::vector<float>> sub_val_, sub_reach_;
-  std::vector<float> bp_strat_;  // flat table: ((bp_idx * bp_bucket_stride_) + bucket) * bp_action_stride_
+  const BlueprintPolicy* bp_ = nullptr;
+  std::vector<uint32_t> local_bp_nodes_;
+  std::vector<uint16_t> local_buckets_;
+  mutable std::vector<uint8_t> bp_node_loaded_;
+  mutable std::vector<float> bp_strat_;  // flat table: ((bp_idx * bp_bucket_stride_) + bucket) * bp_action_stride_
   size_t bp_bucket_stride_ = 0;
   size_t bp_action_stride_ = 0;
   size_t num_active_ = 0;
@@ -79,6 +85,7 @@ class TurnSolution {
   std::vector<uint8_t> active_c0_, active_c1_;
   std::array<std::vector<float>, 2> compact_range_;
   std::vector<RiverCardData> river_cards_;
+  bool has_off_tree_ = false;
 };
 
 }  // namespace pk
