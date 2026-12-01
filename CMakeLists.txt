@@ -14,10 +14,15 @@ add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Wall> $<$<COMPILE_LANGUAGE:CXX>:-
 # For the training VM: tune for the build machine's CPU + LTO. Binaries then only run on CPUs
 # like it, so this stays off for local/dev builds.
 option(PK_NATIVE "Optimise with -O3 -march=native -flto" OFF)
+option(PK_AVX2 "Optimise with -O3 -mavx2 -mfma -flto (portable across e2 platforms)" OFF)
 set(PK_PGO_MODE "OFF" CACHE STRING "PGO mode: OFF, GENERATE, or USE")
 set(PK_PGO_DIR "${CMAKE_BINARY_DIR}/pgo-data" CACHE PATH "Directory for PGO profile data")
-if(PK_NATIVE)
-  add_compile_options(-O3 -march=native -fno-math-errno)
+if(PK_NATIVE OR PK_AVX2)
+  if(PK_NATIVE)
+    add_compile_options(-O3 -march=native -fno-math-errno)
+  else()
+    add_compile_options(-O3 -mavx2 -mfma -fno-math-errno)
+  endif()
   include(CheckIPOSupported)
   check_ipo_supported(RESULT pk_ipo_ok OUTPUT pk_ipo_err)
   if(pk_ipo_ok)
