@@ -2,6 +2,7 @@
 
 #include <cstdint>
 
+#include "cfr/flop_solver.h"
 #include "cfr/policy.h"
 #include "cfr/river_solver.h"
 #include "cfr/turn_solver.h"
@@ -14,7 +15,8 @@ struct MatchBotSpec {
   Kind kind = Kind::CheckCall;
   const BlueprintPolicy* blueprint = nullptr;  // non-owning; must outlive play_mirrored_cpp
   RiverSolverConfig river_cfg{};
-  TurnSolverConfig turn_cfg{};
+  TurnSolverConfig turn_cfg = default_turn_cfg(RiverSolverConfig{});
+  FlopSolverConfig flop_cfg = default_flop_cfg(RiverSolverConfig{});
   double equity_threshold = 0.6;
   int equity_iters = 2000;
   uint64_t seed = 0;

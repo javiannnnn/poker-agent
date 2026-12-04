@@ -286,21 +286,33 @@ PYBIND11_MODULE(_pk, m) {
              return out;
            },
            py::arg("state"), py::arg("hole"), py::arg("board"), py::arg("opp_range"),
-           py::arg("num_rollouts") = 1000, py::arg("seed") = 1);
+           py::arg("num_rollouts") = 1000, py::arg("seed") = 1)
+      .def("set_purify_threshold", &BlueprintPolicy::set_purify_threshold, py::arg("threshold"))
+      .def("purify_threshold", &BlueprintPolicy::purify_threshold);
 
   py::class_<SearchPolicy>(m, "SearchPolicy")
       .def(py::init([](const BlueprintPolicy& bp, int iterations, std::vector<double> first_bet,
-                       std::vector<double> raise, int max_raises) {
+                       std::vector<double> raise, int max_raises, int turn_iterations,
+                       bool multi_continuation, bool safe_resolving, int flop_iterations) {
              RiverSolverConfig cfg;
              cfg.iterations = iterations;
              cfg.first_bet = std::move(first_bet);
              cfg.raise = std::move(raise);
              cfg.max_raises = max_raises;
-             return std::make_unique<SearchPolicy>(bp, cfg);
+             cfg.safe_resolving = safe_resolving;
+             TurnSolverConfig tc = default_turn_cfg(cfg);
+             if (turn_iterations >= 0) tc.iterations = turn_iterations;
+             tc.multi_continuation = multi_continuation;
+             FlopSolverConfig fc = default_flop_cfg(cfg);
+             if (flop_iterations >= 0) fc.iterations = flop_iterations;
+             return std::make_unique<SearchPolicy>(bp, cfg, tc, fc);
            }),
            py::arg("blueprint"), py::arg("iterations") = RiverSolverConfig{}.iterations,
            py::arg("first_bet") = RiverSolverConfig{}.first_bet, py::arg("raise_") = RiverSolverConfig{}.raise,
-           py::arg("max_raises") = RiverSolverConfig{}.max_raises, py::keep_alive<1, 2>())
+           py::arg("max_raises") = RiverSolverConfig{}.max_raises,
+           py::arg("turn_iterations") = -1, py::arg("multi_continuation") = true,
+           py::arg("safe_resolving") = true, py::arg("flop_iterations") = -1,
+           py::keep_alive<1, 2>())
       .def("act",
            [](const SearchPolicy& p, const HandState& st, const std::vector<int>& hole,
               const std::vector<int>& board, uint64_t seed) {
@@ -419,16 +431,25 @@ PYBIND11_MODULE(_pk, m) {
                   },
                   py::arg("blueprint"), py::arg("seed") = 0, py::keep_alive<0, 1>())
       .def_static("search",
-                  [](const BlueprintPolicy& bp, int iterations, uint64_t seed) {
+                  [](const BlueprintPolicy& bp, int iterations, uint64_t seed, int turn_iterations,
+                     bool multi_continuation, bool safe_resolving, int flop_iterations) {
                     MatchBotSpec s;
                     s.kind = MatchBotSpec::Kind::Search;
                     s.blueprint = &bp;
                     s.river_cfg.iterations = iterations;
+                    s.river_cfg.safe_resolving = safe_resolving;
+                    s.turn_cfg = default_turn_cfg(s.river_cfg);
+                    if (turn_iterations >= 0) s.turn_cfg.iterations = turn_iterations;
+                    s.turn_cfg.multi_continuation = multi_continuation;
+                    s.flop_cfg = default_flop_cfg(s.river_cfg);
+                    if (flop_iterations >= 0) s.flop_cfg.iterations = flop_iterations;
                     s.seed = seed;
                     return s;
                   },
                   py::arg("blueprint"), py::arg("iterations") = RiverSolverConfig{}.iterations,
-                  py::arg("seed") = 0, py::keep_alive<0, 1>());
+                  py::arg("seed") = 0, py::arg("turn_iterations") = -1,
+                  py::arg("multi_continuation") = true, py::arg("safe_resolving") = true,
+                  py::arg("flop_iterations") = -1, py::keep_alive<0, 1>());
 
   m.def("play_mirrored",
         [](const MatchBotSpec& a, const MatchBotSpec& b, int deals, uint64_t seed, int threads) {

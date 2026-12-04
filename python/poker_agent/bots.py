@@ -104,11 +104,19 @@ class SearchBot(BlueprintBot):
     name = "search"
 
     def __init__(self, blueprint_dir: str, abstraction_dir: str, betting: str = "small",
-                 seed: int = 0, iterations: int = 200):
+                 seed: int = 0, iterations: int = 200, turn_iterations: int = -1,
+                 multi_continuation: bool = True, safe_resolving: bool = True,
+                 purify_threshold: float | None = None, flop_iterations: int = -1):
         super().__init__(blueprint_dir, abstraction_dir, betting, seed)
         self.iterations = iterations
         self.blueprint = self.policy
-        self.policy = _pk.SearchPolicy(self.blueprint, iterations=iterations)
+        if purify_threshold is not None:
+            self.blueprint.set_purify_threshold(purify_threshold)
+        self.policy = _pk.SearchPolicy(
+            self.blueprint, iterations=iterations, turn_iterations=turn_iterations,
+            multi_continuation=multi_continuation, safe_resolving=safe_resolving,
+            flop_iterations=flop_iterations,
+        )
 
 
 def _blueprint_env() -> tuple[str, str, str]:

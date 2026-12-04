@@ -38,6 +38,7 @@ int usage() {
   std::cerr << "usage: pk_train --name NAME --abstraction DIR --betting PRESET "
                "(--iterations N | --minutes M) [--threads N] [--seed S] "
                "[--checkpoint-minutes M] [--out DIR] [--resume] "
+               "[--sync-checkpoint] [--no-final-checkpoint] [--no-signal-checkpoint] "
                "[--discount-every N] [--discount-until N]\n";
   return 2;
 }
@@ -59,12 +60,21 @@ int main(int argc, char** argv) {
   std::map<std::string, std::string> opt;
   bool resume = false;
   bool sync_checkpoint = false;
+  bool discount_progressive = false;
+  bool no_final_checkpoint = false;
+  bool no_signal_checkpoint = false;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--resume") {
       resume = true;
     } else if (a == "--sync-checkpoint") {
       sync_checkpoint = true;
+    } else if (a == "--discount-progressive") {
+      discount_progressive = true;
+    } else if (a == "--no-final-checkpoint") {
+      no_final_checkpoint = true;
+    } else if (a == "--no-signal-checkpoint") {
+      no_signal_checkpoint = true;
     } else if (a.rfind("--", 0) == 0 && i + 1 < argc) {
       opt[a.substr(2)] = argv[++i];
     } else {
@@ -81,7 +91,13 @@ int main(int argc, char** argv) {
                                        : static_cast<int>(std::thread::hardware_concurrency());
     if (opt.count("seed")) cfg.seed = std::stoull(opt["seed"]);
     if (opt.count("discount-every")) cfg.discount_every = std::stoull(opt["discount-every"]);
-    if (opt.count("discount-until")) cfg.discount_until = std::stoull(opt["discount-until"]);
+    cfg.discount_progressive = discount_progressive;
+    if (opt.count("discount-until")) {
+      const uint64_t du = std::stoull(opt["discount-until"]);
+      cfg.discount_until = (discount_progressive && du == 0) ? UINT64_MAX : du;
+    } else if (discount_progressive) {
+      cfg.discount_until = UINT64_MAX;
+    }
     if (opt.count("dcfr-alpha")) cfg.dcfr_alpha = std::stod(opt["dcfr-alpha"]);
     if (opt.count("dcfr-beta")) cfg.dcfr_beta = std::stod(opt["dcfr-beta"]);
     if (opt.count("dcfr-gamma")) cfg.dcfr_gamma = std::stod(opt["dcfr-gamma"]);
@@ -93,6 +109,13 @@ int main(int argc, char** argv) {
       int idx = 0;
       while (std::getline(ss, part, ',') && idx < 4) cfg.prune_thresholds[idx++] = std::stof(part);
       if (idx != 4 || ss.good()) throw std::invalid_argument("--prune-thresholds expects 4 comma-separated floats");
+    }
+    if (opt.count("prune-pot-scales")) {
+      std::stringstream ss(opt["prune-pot-scales"]);
+      std::string part;
+      int idx = 0;
+      while (std::getline(ss, part, ',') && idx < 4) cfg.prune_pot_scales[idx++] = std::stof(part);
+      if (idx != 4 || ss.good()) throw std::invalid_argument("--prune-pot-scales expects 4 comma-separated floats");
     }
     if (opt.count("prune-prob")) cfg.prune_prob = std::stod(opt["prune-prob"]);
     if (opt.count("strategy-every")) cfg.strategy_every = static_cast<uint32_t>(std::stoul(opt["strategy-every"]));
@@ -130,12 +153,16 @@ int main(int argc, char** argv) {
     const double target_seconds = opt.count("minutes") ? std::stod(opt["minutes"]) * 60 : 1e300;
     uint64_t chunk = 10000;
 
-    auto checkpoint = [&](const char* why) {
-      pk::save_rotating(out, trainer, tree, meta);
+    auto print_stats = [&](const char* why) {
       const double el = seconds_since(start);
       std::cout << "[" << why << "] iteration " << trainer.iteration() << ", elapsed " << el << " s, "
                 << (trainer.iteration() - start_iter) / std::max(el, 1e-9) << " it/s, nonfinite "
                 << trainer.count_nonfinite() << std::endl;
+    };
+
+    auto checkpoint = [&](const char* why) {
+      pk::save_rotating(out, trainer, tree, meta);
+      print_stats(why);
       last_ckpt = Clock::now();
     };
 
@@ -151,6 +178,7 @@ int main(int argc, char** argv) {
       if (bg_ckpt.joinable()) {
         if (bg_ckpt_done.load(std::memory_order_acquire) || trainer.will_discount_in(step)) {
           bg_ckpt.join();
+          trainer.set_defer_sum_rescale(false);
         }
       }
       const auto t0 = Clock::now();
@@ -160,7 +188,10 @@ int main(int argc, char** argv) {
       chunk = std::max<uint64_t>(1000, static_cast<uint64_t>(chunk * std::clamp(5.0 / std::max(dt, 1e-3), 0.5, 2.0)));
       if (seconds_since(last_ckpt) >= ckpt_minutes * 60) {
         if (!sync_checkpoint) {
-          if (bg_ckpt.joinable()) bg_ckpt.join();
+          if (bg_ckpt.joinable()) {
+            bg_ckpt.join();
+            trainer.set_defer_sum_rescale(false);
+          }
           const double el = seconds_since(start);
           const uint64_t it = trainer.iteration();
           const double ips = (it - start_iter) / std::max(el, 1e-9);
@@ -168,6 +199,7 @@ int main(int argc, char** argv) {
           pk::CheckpointSnapshot snap = pk::capture_snapshot(trainer);
           bg_ckpt_done.store(false, std::memory_order_release);
           bg_ckpt_cancel.store(false, std::memory_order_relaxed);
+          trainer.set_defer_sum_rescale(true);
           bg_ckpt = std::thread([&, snap = std::move(snap), el, it, ips, nf]() {
             try {
               if (pk::save_rotating_streaming(out, snap, trainer, tree, meta, &bg_ckpt_cancel)) {
@@ -189,8 +221,13 @@ int main(int argc, char** argv) {
     if (bg_ckpt.joinable()) {
       if (g_stop) bg_ckpt_cancel.store(true, std::memory_order_relaxed);
       bg_ckpt.join();
+      trainer.set_defer_sum_rescale(false);
     }
-    checkpoint(g_stop ? "signal" : "final");
+    if (g_stop ? no_signal_checkpoint : no_final_checkpoint) {
+      print_stats(g_stop ? "signal" : "final");
+    } else {
+      checkpoint(g_stop ? "signal" : "final");
+    }
   } catch (const std::exception& e) {
     std::cerr << "error: " << e.what() << "\n";
     return 1;

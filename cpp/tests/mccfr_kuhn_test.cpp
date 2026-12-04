@@ -46,7 +46,8 @@ TEST(MccfrKuhn, SingleThreadIsDeterministic) {
   MccfrTrainer a(t, d, kuhn_config(1)), b(t, d, kuhn_config(1));
   a.run(20000);
   b.run(20000);
-  EXPECT_EQ(a.strategy_sums(), b.strategy_sums());
+  EXPECT_EQ(a.hi_sums(), b.hi_sums());
+  EXPECT_EQ(a.lo_sums(), b.lo_sums());
   EXPECT_EQ(a.hi_regrets(), b.hi_regrets());
   EXPECT_EQ(a.lo_regrets(), b.lo_regrets());
 }
@@ -347,4 +348,99 @@ TEST(MccfrKuhn, FourPassDuplicateDealHunl) {
   tr.run(4096);
   EXPECT_EQ(tr.iteration(), 4096u);
   EXPECT_EQ(tr.count_nonfinite(), 0u);
+}
+
+TEST(MccfrKuhn, ProgressiveDiscountAndPotScaledPruningWork) {
+  const auto abs_dir = test_support::fake_abstraction("pk_fake_abs_pot_prune", {169, 2, 2, 2});
+  CardAbstraction ca = CardAbstraction::load(abs_dir);
+  HunlDealer dealer = HunlDealer::from_abstraction(ca);
+  BettingTree tree = BettingTree::build(BettingAbstraction::preset("tiny"));
+  MccfrConfig c;
+  c.threads = 2;
+  c.discount_every = 100;
+  c.discount_until = UINT64_MAX;
+  c.discount_progressive = true;
+  c.strategy_weight_gamma = 2.0;
+  c.strategy_weight_period = 1000;
+  c.prune_after = 500;
+  c.prune_pot_scales = {500.0f, 200.0f, 100.0f, 0.0f};  // river pruning disabled (0.0)
+  MccfrTrainer tr(tree, dealer, c);
+  tr.run(3000);
+  // 0..2000 at step 100 (20 discounts) + 2000..3000 at step 500 (2 discounts) = 22 discounts.
+  EXPECT_EQ(tr.discounts(), 22u);
+  EXPECT_EQ(tr.count_nonfinite(), 0u);
+}
+
+TEST(MccfrKuhn, PotScaledDiscountProtectsPrunedSmallPotWhileDiscountingUnprunedBigPot) {
+  BettingTree tree = BettingTree::build(BettingAbstraction::preset("tiny"));
+  // Dealer that always deals bucket 0 so bucket 1 is untouched by traversal, isolating discount().
+  struct Bucket0Dealer : Dealer {
+    int num_buckets(int s) const override { return s == 0 ? 3 : 2; }
+    Deal deal(std::mt19937_64&) const override {
+      Deal d{};
+      d.showdown = 1;
+      return d;
+    }
+  } dealer;
+
+  uint32_t small_pot_node = UINT32_MAX;
+  uint32_t big_pot_node = UINT32_MAX;
+  int64_t small_pot_val = INT64_MAX;
+  int64_t big_pot_val = 0;
+  for (uint32_t nd = 0; nd < tree.num_nodes(); ++nd) {
+    const Node& n = tree.node(nd);
+    if (n.player == -1 || n.street != 1) continue;
+    const int64_t pot = static_cast<int64_t>(n.contrib[0]) + n.contrib[1];
+    if (pot < small_pot_val) {
+      small_pot_val = pot;
+      small_pot_node = nd;
+    }
+    if (pot > big_pot_val) {
+      big_pot_val = pot;
+      big_pot_node = nd;
+    }
+  }
+  ASSERT_NE(small_pot_node, UINT32_MAX);
+  ASSERT_NE(big_pot_node, UINT32_MAX);
+  ASSERT_GT(big_pot_val, small_pot_val * 4);
+
+  for (int threads : {1, 2}) {
+    MccfrConfig c;
+    c.threads = threads;
+    c.discount_every = 10;
+    c.discount_until = 100;
+    c.prune_after = 0;
+    c.prune_prob = 0.0;
+    c.prune_pot_scales = {100.0f, 100.0f, 100.0f, 100.0f};
+    MccfrTrainer tr(tree, dealer, c);
+
+    // Threshold = -100 * pot chips.
+    // Small pot: choose midway between small_pot_val and big_pot_val so small is < thresh (frozen)
+    // and big is > thresh (discounted).
+    const double test_reg = -100.0 * static_cast<double>(small_pot_val) * 2.0;
+    const size_t s_idx = tr.infoset_index(small_pot_node, 1);
+    const size_t b_idx = tr.infoset_index(big_pot_node, 1);
+    tr.set_regret_chips(s_idx, test_reg);
+    tr.set_regret_chips(b_idx, test_reg);
+    tr.run(10);
+    EXPECT_EQ(tr.discounts(), 1u);
+    EXPECT_EQ(tr.get_regret_chips(s_idx), test_reg) << "threads=" << threads;
+    EXPECT_GT(tr.get_regret_chips(b_idx), test_reg) << "threads=" << threads;
+  }
+}
+
+TEST(MccfrKuhn, DcfrBetaZeroVsHalfConvergence) {
+  BettingTree t = kuhn::build_tree();
+  kuhn::Dealer d;
+  for (double beta : {0.5, 0.0}) {
+    MccfrConfig c = kuhn_config(1);
+    c.dcfr_alpha = 1.5;
+    c.dcfr_beta = beta;
+    c.dcfr_gamma = 2.0;
+    MccfrTrainer tr(t, d, c);
+    tr.run(200000);
+    const double expl = kuhn::exploitability(t, tr);
+    std::cout << "[kuhn dcfr beta=" << beta << "] exploitability=" << expl << "\n";
+    EXPECT_LT(expl, 0.01);
+  }
 }

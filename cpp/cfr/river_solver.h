@@ -14,6 +14,7 @@ struct RiverSolverConfig {
   std::vector<double> raise{0.5, 1.0};                       // pot fractions, raises
   int max_raises = 2;  // sized bets/raises on the river; all-in is always offered
   int iterations = 200;  // ~0.6% of the pot exploitable on uniform ranges
+  bool safe_resolving = true;  // CFR-D reach gadget at river root
 };
 
 using Range = std::array<std::vector<float>, 2>;  // per seat, kNumCombos reach weights
@@ -39,7 +40,9 @@ struct RiverChildSummary {
 class RiverSolution {
  public:
   static RiverSolution solve(const HandState& root, const Card board[5], const Range& ranges,
-                             const std::vector<Action>& path, const RiverSolverConfig& cfg);
+                             const std::vector<Action>& path, const RiverSolverConfig& cfg,
+                             const std::vector<float>* opp_alt_values = nullptr,
+                             int gadget_player = -1);
 
   // Node reached from the root by `actions`, or -1 if the tree doesn't contain it.
   int find(const std::vector<Action>& actions) const;
@@ -70,8 +73,9 @@ class RiverSolution {
 
   void build(const HandState& st, int raises, const std::vector<Action>& path, size_t depth,
              bool on_path, const RiverSolverConfig& cfg);
-  // Writes the traverser's counterfactual values at node n into val_[n].
-  void cfr(int n, int p, const float* opp_reach, float pos_w, float neg_w, float strat_w);
+  // Writes the traverser's counterfactual values at node n into v_out.
+  void cfr(int n, int p, int depth, int iter, int total_iters, const float* opp_reach,
+           float* v_out);
   Vec best_response(int n, int p, const Vec& opp_reach) const;
   void terminal(int n, int p, const float* opp_reach, float* out) const;
   void current_strategy(int n, float* out) const;
@@ -79,12 +83,16 @@ class RiverSolution {
 
   std::vector<TreeNode> nodes_;
   std::vector<float> regret_, strat_sum_;
-  std::vector<float> sigma_;                   // scratch: current strategy, same layout as regret_
-  std::vector<std::vector<float>> val_, reach_;  // scratch per node: values, opponent reach
+  std::vector<float> sigma_buf_, val_buf_, reach_buf_;  // depth-indexed flat CFR scratch
+  std::vector<double> pos_cum_;
+  std::vector<int> last_disc_iter_;
+  int max_depth_ = 0;
+  size_t max_actions_ = 1;
   size_t num_active_ = 0;
   std::array<int16_t, kNumCombos> combo_to_active_{};
   std::vector<uint8_t> active_c0_, active_c1_;
   std::vector<uint32_t> active_rank_;
+  std::vector<int> rank_groups_;
   std::array<std::vector<float>, 2> compact_range_;
   bool has_off_tree_ = false;
 };

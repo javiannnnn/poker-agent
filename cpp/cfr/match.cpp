@@ -126,7 +126,7 @@ MirroredMatchResult play_mirrored_cpp(const MatchBotSpec& a, const MatchBotSpec&
   std::atomic<int> next_deal{0};
 
   auto worker = [&]() {
-    constexpr int kChunk = 16;
+    constexpr int kChunk = 4;
     while (true) {
       const int start = next_deal.fetch_add(kChunk, std::memory_order_relaxed);
       if (start >= deals) break;
@@ -135,11 +135,21 @@ MirroredMatchResult play_mirrored_cpp(const MatchBotSpec& a, const MatchBotSpec&
         // Recreate SearchPolicy per deal so turn/river/range caches are shared across
         // both mirrored seats of this deal without growing unboundedly over 100k+ deals.
         std::unique_ptr<SearchPolicy> sa, sb;
+        std::shared_ptr<TurnBoardCache> cache_a, cache_b;
         if (a.kind == MatchBotSpec::Kind::Search) {
-          sa = std::make_unique<SearchPolicy>(*a.blueprint, a.river_cfg, a.turn_cfg);
+          cache_a = std::make_shared<TurnBoardCache>();
+          sa = std::make_unique<SearchPolicy>(*a.blueprint, a.river_cfg, a.turn_cfg, a.flop_cfg);
+          sa->set_turn_board_cache(cache_a);
         }
         if (b.kind == MatchBotSpec::Kind::Search) {
-          sb = std::make_unique<SearchPolicy>(*b.blueprint, b.river_cfg, b.turn_cfg);
+          if (cache_a &&
+              a.blueprint->abstraction_identity() == b.blueprint->abstraction_identity()) {
+            cache_b = cache_a;
+          } else {
+            cache_b = std::make_shared<TurnBoardCache>();
+          }
+          sb = std::make_unique<SearchPolicy>(*b.blueprint, b.river_cfg, b.turn_cfg, b.flop_cfg);
+          sb->set_turn_board_cache(cache_b);
         }
         Card cards[9];
         sample_deal(seed, d, cards);

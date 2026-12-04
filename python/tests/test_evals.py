@@ -1,7 +1,7 @@
 from pathlib import Path
 
-from poker_agent.cloud_eval import CloudEval
-from poker_agent.evals import (MAX_ATTEMPTS, battery, final_due, latest_result, next_snapshot_name, ordered,
+from poker_agent.cloud_eval import CloudEval, MatchSession, detailed_analysis
+from poker_agent.evals import (MAX_ATTEMPTS, Match, battery, final_due, latest_result, next_snapshot_name, ordered,
                                pending, previous, snapshot_names)
 
 RUN = "r"
@@ -197,3 +197,105 @@ def test_evaluate_resumes_from_partial_log(tmp_path):
     res = st.files["evals/r/results.txt"].splitlines()
     assert len(res) == 5
     assert res[:2] == ["seed 1: cached1", "seed 2: cached2"]
+
+
+def test_custom_opponents_search_series_writes_separate_prefix(tmp_path):
+    existing = {f"evals/v2-{i}/results.txt": f"blueprint-{i}" for i in range(1, 6)}
+    st = FakeStore({**snaps("v2-1", "v2-2", "v2-3", "v2-4", "v2-5", "v2-6"), **existing})
+    played, sent = [], []
+
+    def play(a, m):
+        played.append((a, m.b, m.deals, m.seed))
+        opp = Path(m.b.split(":", 1)[1].split("@", 1)[0]).name
+        idx = int(opp.rsplit("-", 1)[1])
+        bb = 8.0 - idx * 1.5
+        return f"{a} vs {m.b}: {bb:+.2f} ± 2.00 bb/100 over {2 * m.deals} hands ({int(bb * 1000):+d} chips)"
+
+    job = CloudEval(
+        st, "v2", tmp_path, "large8k6k2k", "large_lean", sent.append, play,
+        search=True,
+        opponents=["v2-1", "v2-2", "v2-3", "v2-4", "v2-5"],
+        deals=50_000,
+        seeds=[1],
+        out_suffix="-search",
+    )
+    assert job.run_all() == 1
+    assert len(played) == 5
+    assert all(a.startswith("search:") and b.startswith("search:") for a, b, _, _ in played)
+    assert [(Path(b.split(":", 1)[1].split("@", 1)[0]).name, d, s) for _, b, d, s in played] == [
+        (f"v2-{i}", 50_000, 1) for i in range(1, 6)
+    ]
+    assert "evals/v2-6-search/log.txt" in st.files
+    assert "evals/v2-6-search/results.txt" in st.files
+    assert "evals/v2-6-search/analysis.txt" in st.files
+    assert "evals/v2-6/results.txt" in st.files
+    for i in range(1, 6):
+        assert st.files[f"evals/v2-{i}/results.txt"] == f"blueprint-{i}"
+    assert "natural-language analysis" in st.files["evals/v2-6-search/analysis.txt"]
+    assert "Series progression:" in st.files["evals/v2-6-search/analysis.txt"]
+
+
+def test_custom_opponents_resumes_from_search_log_and_resets_attempts(tmp_path):
+    existing = {f"evals/v2-{i}/results.txt": f"blueprint-{i}" for i in range(1, 6)}
+    st = FakeStore({
+        **snaps("v2-1", "v2-2", "v2-3", "v2-4", "v2-5", "v2-6"),
+        **existing,
+        "evals/v2-6-search/attempts": "2\n",
+        "evals/v2-6-search/log.txt": (
+            "seed 1: search:v2-6 vs search:v2-1: +6.50 ± 2.10 bb/100 over 100000 hands (+6500 chips)\n"
+        ),
+    })
+    played = []
+
+    def play(a, m):
+        played.append(m.b)
+        return f"{a} vs {m.b}: +1.00 ± 2.00 bb/100 over {2 * m.deals} hands (+1000 chips)"
+
+    job = CloudEval(
+        st, "v2", tmp_path, "large8k6k2k", "large_lean", lambda _: None, play,
+        search=True,
+        opponents=["v2-1", "v2-2", "v2-3", "v2-4", "v2-5"],
+        deals=50_000,
+        seeds=[1],
+        out_suffix="-search",
+    )
+    assert job.run_all() == 1
+    assert len(played) == 4
+    assert st.files["evals/v2-6-search/attempts"].strip() == "1"
+    assert len(st.files["evals/v2-6-search/results.txt"].splitlines()) == 5
+
+
+def test_detailed_analysis_reports_significance_and_progression():
+    body = "\n".join([
+        "seed 1: search:large-lean-v2-6 vs search:large-lean-v2-1: +6.40 ± 2.50 bb/100 over 100000 hands (+6400 chips)",
+        "seed 1: search:large-lean-v2-6 vs search:large-lean-v2-5: +1.10 ± 2.40 bb/100 over 100000 hands (+1100 chips)",
+    ])
+    out = detailed_analysis("large-lean-v2-6-search", body)
+    assert "statistically significant win" in out
+    assert "within noise" in out
+    assert "100,000 hands" in out
+    assert "Series progression:" in out
+
+
+def test_match_session_caches_bot_a_across_opponents():
+    loaded = []
+    played = []
+
+    def make_bot_fn(spec):
+        loaded.append(spec)
+        return f"bot({spec})"
+
+    def play_fn(a, b, deals, seed, threads=0):
+        played.append((a, b, deals, seed, threads))
+        return type("Res", (), {"deals": deals, "a_chips": 1200, "bb_per_100": 1.2, "ci95": 2.0})()
+
+    session = MatchSession(make_bot_fn=make_bot_fn, play_fn=play_fn)
+    out1 = session("search:v2-6", Match("search:v2-1", 50_000, 1))
+    out2 = session("search:v2-6", Match("search:v2-2", 50_000, 1))
+    assert loaded == ["search:v2-6", "search:v2-1", "search:v2-2"]
+    assert played == [
+        ("bot(search:v2-6)", "bot(search:v2-1)", 50_000, 1, 0),
+        ("bot(search:v2-6)", "bot(search:v2-2)", 50_000, 1, 0),
+    ]
+    assert out1 == "search:v2-6 vs search:v2-1: +1.20 ± 2.00 bb/100 over 100000 hands (+1200 chips)"
+    assert out2 == "search:v2-6 vs search:v2-2: +1.20 ± 2.00 bb/100 over 100000 hands (+1200 chips)"

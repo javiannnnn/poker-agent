@@ -161,8 +161,7 @@ TEST(Policy, ReleasesRegretsAfterLoading) {
   HunlDealer dealer = HunlDealer::from_abstraction(ca);
   BettingTree tree = BettingTree::build(BettingAbstraction::preset("tiny"));
   MccfrTrainer full(tree, dealer, MccfrConfig{});
-  EXPECT_EQ(policy().strategy_bytes(),
-            full.memory_bytes() - full.hi_count() * sizeof(int64_t) - full.lo_count() * sizeof(int32_t));
+  EXPECT_EQ(policy().strategy_bytes(), full.num_infoset_actions() * sizeof(uint16_t));
 }
 
 TEST(Policy, RangeProbsMatchActionProbsForEveryCombo) {

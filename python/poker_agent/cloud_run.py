@@ -14,6 +14,7 @@ import os
 import shlex
 import signal
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -115,13 +116,26 @@ def run(cfg: RunConfig, *, spawn, upload, clock=time.monotonic, sleep=time.sleep
     proc = spawn(cmd, log)
     last_flush = clock()
     signalled = False
+    bg_upload: threading.Thread | None = None
+
+    def start_bg_ckpt_upload() -> None:
+        nonlocal bg_upload
+        if bg_upload is not None and bg_upload.is_alive():
+            return  # skip overlapping periodic upload; next tick or final upload catches up
+        bg_upload = threading.Thread(target=lambda: (put(ckpt), put(log)), daemon=True)
+        bg_upload.start()
+
     while True:
         code = proc.poll()
         if code is not None:
             break
         if stop_requested():
             proc.send_signal(signal.SIGTERM)
-            code = proc.wait(timeout=25)
+            try:
+                code = proc.wait(timeout=25)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                code = proc.wait()
             signalled = True
             break
         sleep(cfg.poll)
@@ -132,14 +146,19 @@ def run(cfg: RunConfig, *, spawn, upload, clock=time.monotonic, sleep=time.sleep
             put(ledger.path)
         if mtime() != seen:
             seen = mtime()
-            put(ckpt)
-            put(log)
+            start_bg_ckpt_upload()
 
+    if bg_upload is not None and bg_upload.is_alive() and not signalled:
+        bg_upload.join()
     ledger.add(clock() - last_flush)
+    if signalled:
+        for f in (ledger.path, log):
+            put(f)
+        if mtime() != seen:
+            put(ckpt)
+        return "signal"
     for f in (ckpt, log, ledger.path):
         put(f)
-    if signalled:
-        return "signal"
     if code != 0:
         marker("ERROR")
         return "error"
@@ -165,9 +184,15 @@ def main() -> None:
     p.add_argument("--no-poweroff", action="store_true")
     args = p.parse_args()
     cfg = load_config(args.config)
-    stop = {"flag": False}
-    signal.signal(signal.SIGTERM, lambda *_: stop.__setitem__("flag", True))
-    result = run(cfg, spawn=popen_spawn, upload=gcloud_upload, stop_requested=lambda: stop["flag"])
+    stop_event = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop_event.set())
+    result = run(
+        cfg,
+        spawn=popen_spawn,
+        upload=gcloud_upload,
+        sleep=stop_event.wait,
+        stop_requested=stop_event.is_set,
+    )
     print(f"cloud_run: {result}", flush=True)
     if result in ("budget", "done", "error") and not args.no_poweroff:
         subprocess.run(["systemctl", "poweroff"], check=False)

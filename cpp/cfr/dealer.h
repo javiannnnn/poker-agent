@@ -37,23 +37,19 @@ struct LazyDeal {
   }
 
   inline uint16_t get_bucket(int p, int s) const {
-    uint16_t b = bucket[p][s];
-    if (b == UINT16_MAX) {
-      b = ca->bucket_unchecked(s, cards + 2 * p, s ? cards + 4 : nullptr);
-      bucket[p][s] = b;
-    }
-    return b;
+    const uint16_t b = bucket[p][s];
+    if (b != UINT16_MAX) [[likely]] return b;
+    return compute_bucket(p, s);
   }
 
   inline int8_t get_showdown() const {
-    if (showdown == 2) {
-      const BoardEvalState bs = BoardEvalState::from_board(cards + 4);
-      const HandRank r0 = bs.eval_with(cards[0], cards[1]);
-      const HandRank r1 = bs.eval_with(cards[2], cards[3]);
-      showdown = r0 > r1 ? 1 : (r0 < r1 ? -1 : 0);
-    }
-    return showdown;
+    if (showdown != 2) [[likely]] return showdown;
+    return compute_showdown();
   }
+
+ private:
+  [[gnu::noinline]] uint16_t compute_bucket(int p, int s) const;
+  [[gnu::noinline]] int8_t compute_showdown() const;
 };
 
 class Dealer {

@@ -11,6 +11,20 @@ namespace {
 constexpr int kBoardLen[4] = {0, 3, 4, 5};
 }
 
+uint16_t LazyDeal::compute_bucket(int p, int s) const {
+  const uint16_t b = ca->bucket_unchecked(s, cards + 2 * p, s ? cards + 4 : nullptr);
+  bucket[p][s] = b;
+  return b;
+}
+
+int8_t LazyDeal::compute_showdown() const {
+  const BoardEvalState bs = BoardEvalState::from_board(cards + 4);
+  const HandRank r0 = bs.eval_with(cards[0], cards[1]);
+  const HandRank r1 = bs.eval_with(cards[2], cards[3]);
+  showdown = r0 > r1 ? 1 : (r0 < r1 ? -1 : 0);
+  return showdown;
+}
+
 HunlDealer::HunlDealer(BucketFn bucket, std::array<int, 4> num_buckets,
                        const CardAbstraction* fast_ca)
     : bucket_(std::move(bucket)), num_buckets_(num_buckets), fast_ca_(fast_ca) {}
