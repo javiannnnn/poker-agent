@@ -210,3 +210,40 @@ TEST(SearchPolicy, InspectRiverExposesEvsAndChildSummaries) {
   EXPECT_FALSE(insp.actions.empty());
   EXPECT_FALSE(insp.child_summaries.empty());
 }
+
+TEST(RiverSolver, SafeResolvingGadgetProducesValidStrategyAndDefendsAltValues) {
+  const HandState root = river_state("ck/kk/kk/");
+  const auto board = parse_cards("KhKd7c4s2h");
+  const Range r = uniform_ranges(board);
+  RiverSolverConfig sc;
+  sc.first_bet = {1.0};
+  sc.raise = {};
+  sc.max_raises = 1;
+  sc.iterations = 100;
+  sc.safe_resolving = true;
+  std::vector<float> alt_v(kNumCombos, 0.0f);
+  const RiverSolution s = RiverSolution::solve(root, board.data(), r, {}, sc, &alt_v, 0);
+  const size_t na = s.actions(0).size();
+  ASSERT_GE(na, 2u);
+  for (int k = 0; k < kNumCombos; k += 17) {
+    double sum = 0.0;
+    for (size_t a = 0; a < na; ++a) {
+      const float p = s.prob(0, static_cast<int>(a), k);
+      ASSERT_FALSE(std::isnan(p));
+      ASSERT_GE(p, 0.0f);
+      sum += p;
+    }
+    EXPECT_NEAR(sum, 1.0, 1e-4);
+  }
+
+  const SearchPolicy sp_safe(tiny_blueprint(), sc);
+  const auto hole = parse_cards("AsAh");
+  double tot = 0.0;
+  for (const auto& [a, p] : sp_safe.action_probs(root, hole.data(), board.data())) {
+    (void)a;
+    EXPECT_FALSE(std::isnan(p));
+    EXPECT_GE(p, 0.0f);
+    tot += p;
+  }
+  EXPECT_NEAR(tot, 1.0, 1e-4);
+}

@@ -53,6 +53,7 @@ struct BlueprintRiverNode {
   int contrib[2] = {0, 0};
   uint32_t bp_node = 0;
   std::vector<int> children;
+  std::vector<Action::Kind> action_kinds;
 };
 
 // Plays a trained blueprint in the real game. Real histories are replayed onto the
@@ -93,7 +94,11 @@ class BlueprintPolicy {
   size_t strategy_bytes() const;
 
   uint16_t river_bucket(const Card hole[2], const Card board[5]) const;
+  uint16_t river_bucket_unchecked(const Card hole[2], const Card board[5]) const;
+  uint16_t turn_bucket_unchecked(const Card hole[2], const Card board[4]) const;
+  const void* abstraction_identity() const;
   std::vector<BlueprintRiverNode> river_subtree(const HandState& real) const;
+  std::vector<BlueprintRiverNode> turn_subtree(const HandState& real) const;
   void average_strategy_into(uint32_t bp_node, uint16_t bucket, float* out) const;
 
  private:

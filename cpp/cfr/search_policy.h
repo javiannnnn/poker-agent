@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "cfr/flop_solver.h"
 #include "cfr/policy.h"
 #include "cfr/river_solver.h"
 #include "cfr/turn_solver.h"
@@ -21,6 +22,8 @@ class SearchPolicy {
  public:
   SearchPolicy(const BlueprintPolicy& blueprint, RiverSolverConfig cfg);
   SearchPolicy(const BlueprintPolicy& blueprint, RiverSolverConfig cfg, TurnSolverConfig turn_cfg);
+  SearchPolicy(const BlueprintPolicy& blueprint, RiverSolverConfig cfg, TurnSolverConfig turn_cfg,
+               FlopSolverConfig flop_cfg);
 
   std::vector<std::pair<Action, float>> action_probs(const HandState& real, const Card hole[2],
                                                      const Card* board) const;
@@ -33,6 +36,10 @@ class SearchPolicy {
   Range river_ranges(const HandState& real, const Card board[5]) const;
   // Both players' Bayesian ranges up to the current state across any street (0..3).
   Range bayesian_ranges(const HandState& real, const Card* board) const;
+
+  void set_turn_board_cache(std::shared_ptr<const TurnBoardCache> cache) {
+    turn_board_cache_ = std::move(cache);
+  }
 
   struct RiverInspection {
     int iterations = 0;
@@ -56,16 +63,24 @@ class SearchPolicy {
     std::shared_ptr<const TurnSolution> sol;
     int node;
   };
+  struct SolvedFlop {
+    std::shared_ptr<const FlopSolution> sol;
+    int node;
+  };
   Solved solved(const HandState& real, const Card board[5]) const;
   SolvedTurn solved_turn(const HandState& real, const Card board[4]) const;
+  SolvedFlop solved_flop(const HandState& real, const Card board[3]) const;
   Range street_ranges(const HandState& real, const Card* board, int target_street) const;
 
   const BlueprintPolicy& bp_;
   RiverSolverConfig cfg_;
   TurnSolverConfig turn_cfg_;
+  FlopSolverConfig flop_cfg_;
+  std::shared_ptr<const TurnBoardCache> turn_board_cache_;
   mutable std::mutex mu_;
   mutable std::map<std::string, std::shared_ptr<const RiverSolution>> cache_;
   mutable std::map<std::string, std::shared_ptr<const TurnSolution>> turn_cache_;
+  mutable std::map<std::string, std::shared_ptr<const FlopSolution>> flop_cache_;
   mutable std::map<std::string, Range> range_cache_;
 };
 

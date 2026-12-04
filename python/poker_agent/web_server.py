@@ -107,8 +107,19 @@ def load_bot_from_env() -> BlueprintBot | SearchBot | EquityBot:
     ab = os.environ.get("PK_ABSTRACTION_DIR")
     betting = os.environ.get("PK_BETTING", "small")
     iters = int(os.environ.get("PK_SEARCH_ITERS", "200"))
+    turn_iters = int(os.environ.get("PK_TURN_ITERS", "200"))
+    flop_iters = int(os.environ.get("PK_FLOP_ITERS", "60"))
+    multi_cont = os.environ.get("PK_MULTI_CONT", "1").lower() in ("1", "true", "yes")
+    safe_res = os.environ.get("PK_SAFE_RESOLVING", "1").lower() in ("1", "true", "yes")
+    purify = os.environ.get("PK_PURIFY_THRESHOLD")
     if bp and ab:
-        return SearchBot(bp, ab, betting=betting, iterations=iters)
+        return SearchBot(
+            bp, ab, betting=betting, iterations=iters,
+            turn_iterations=turn_iters, multi_continuation=multi_cont,
+            safe_resolving=safe_res,
+            purify_threshold=float(purify) if purify is not None else None,
+            flop_iterations=flop_iters,
+        )
     return EquityBot()
 
 

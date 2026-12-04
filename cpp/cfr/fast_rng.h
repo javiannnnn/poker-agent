@@ -9,8 +9,8 @@
 
 namespace pk {
 
-// Fast, high-quality PRNG (xoshiro256**, 32-byte register-resident state).
-class FastRng {
+// Fast, high-quality PRNG (xoshiro256**, 32-byte register-resident state, cache-line padded).
+class alignas(64) FastRng {
  public:
   explicit FastRng(uint64_t seed = 1) { this->seed(seed); }
 

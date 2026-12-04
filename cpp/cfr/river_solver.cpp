@@ -29,10 +29,24 @@ struct Blockers {
   }
 };
 
+struct BlockersF {
+  float total = 0.0f;
+  float card[52] = {};
+  void add(uint8_t c0, uint8_t c1, float w) {
+    total += w;
+    card[c0] += w;
+    card[c1] += w;
+  }
+  float compatible(uint8_t c0, uint8_t c1, float self) const {
+    return total - card[c0] - card[c1] + self;
+  }
+};
+
 }  // namespace
 
 RiverSolution RiverSolution::solve(const HandState& root, const Card board[5], const Range& ranges,
-                                   const std::vector<Action>& path, const RiverSolverConfig& cfg) {
+                                   const std::vector<Action>& path, const RiverSolverConfig& cfg,
+                                   const std::vector<float>* opp_alt_values, int gadget_player) {
   if (root.street() != 3 || root.is_terminal()) throw std::invalid_argument("root must be a live river state");
   for (const auto& r : ranges)
     if (r.size() != kNumCombos) throw std::invalid_argument("range must have 1326 weights");
@@ -70,6 +84,12 @@ RiverSolution RiverSolution::solve(const HandState& root, const Card board[5], c
     s.compact_range_[0][idx] = ranges[0][k];
     s.compact_range_[1][idx] = ranges[1][k];
   }
+  for (size_t i = 0; i < m;) {
+    s.rank_groups_.push_back(static_cast<int>(i));
+    const uint32_t rk = s.active_rank_[i];
+    while (i < m && s.active_rank_[i] == rk) ++i;
+  }
+  s.rank_groups_.push_back(static_cast<int>(m));
 
   int raises = 0;  // sized bets already made on this street
   {
@@ -84,25 +104,74 @@ RiverSolution RiverSolution::solve(const HandState& root, const Card board[5], c
   for (auto& n : s.nodes_) n.offset = total, total += n.actions.size() * m;
   s.regret_.assign(total, 0.0f);
   s.strat_sum_.assign(total, 0.0f);
-  s.sigma_.assign(total, 0.0f);
-  s.val_.assign(s.nodes_.size(), std::vector<float>(m, 0.0f));
-  s.reach_.assign(s.nodes_.size(), std::vector<float>(m, 0.0f));
-
+  const size_t d_slots = static_cast<size_t>(s.max_depth_ + 1);
+  s.sigma_buf_.assign(d_slots * s.max_actions_ * m, 0.0f);
+  s.val_buf_.assign(d_slots * s.max_actions_ * m, 0.0f);
+  s.reach_buf_.assign(d_slots * m, 0.0f);
+  s.last_disc_iter_.assign(s.nodes_.size(), 0);
+  s.pos_cum_.resize(static_cast<size_t>(std::max(0, cfg.iterations)) + 1, 1.0);
   for (int t = 1; t <= cfg.iterations; ++t) {
     const double ta = std::pow(t, 1.5);
-    const float pos_w = static_cast<float>(ta / (ta + 1)), neg_w = 0.5f,
-                strat_w = static_cast<float>(std::pow(static_cast<double>(t) / (t + 1), 2));
-    for (int p = 0; p < 2; ++p) s.cfr(0, p, s.compact_range_[1 - p].data(), pos_w, neg_w, strat_w);
+    s.pos_cum_[t] = s.pos_cum_[t - 1] * (ta / (ta + 1.0));
+  }
+
+  const bool use_gadget = (gadget_player == 0 || gadget_player == 1) && opp_alt_values != nullptr &&
+                          opp_alt_values->size() == kNumCombos;
+  std::vector<float> compact_alt_v, gadget_regret, gadget_sigma, opp_enter_reach;
+  if (use_gadget) {
+    compact_alt_v.resize(m);
+    for (size_t idx = 0; idx < m; ++idx) compact_alt_v[idx] = (*opp_alt_values)[active[idx].second];
+    gadget_regret.assign(2 * m, 0.0f);
+    gadget_sigma.assign(2 * m, 0.5f);
+    opp_enter_reach.assign(m, 0.0f);
+  }
+
+  std::vector<float> root_v(m, 0.0f);
+  for (int t = 1; t <= cfg.iterations; ++t) {
+    if (use_gadget) {
+      for (size_t h = 0; h < m; ++h) {
+        const float r0 = std::max(0.0f, gadget_regret[h]);
+        const float r1 = std::max(0.0f, gadget_regret[m + h]);
+        const float rsum = r0 + r1;
+        gadget_sigma[h] = rsum > 0.0f ? r0 / rsum : 0.5f;
+        gadget_sigma[m + h] = rsum > 0.0f ? r1 / rsum : 0.5f;
+      }
+      const float pos_w = static_cast<float>(s.pos_cum_[t] / s.pos_cum_[t - 1]);
+      const float neg_w = 0.5f;
+      for (int p = 0; p < 2; ++p) {
+        if (p != gadget_player) {
+          for (size_t h = 0; h < m; ++h)
+            opp_enter_reach[h] = s.compact_range_[gadget_player][h] * gadget_sigma[h];
+          s.cfr(0, p, 0, t, cfg.iterations, opp_enter_reach.data(), root_v.data());
+        } else {
+          s.cfr(0, p, 0, t, cfg.iterations, s.compact_range_[1 - p].data(), root_v.data());
+          for (size_t h = 0; h < m; ++h) {
+            const float v_enter = root_v[h];
+            const float v_term = compact_alt_v[h];
+            const float v_g = gadget_sigma[h] * v_enter + gadget_sigma[m + h] * v_term;
+            const float x0 = gadget_regret[h] + v_enter - v_g;
+            const float x1 = gadget_regret[m + h] + v_term - v_g;
+            gadget_regret[h] = x0 * (x0 > 0.0f ? pos_w : neg_w);
+            gadget_regret[m + h] = x1 * (x1 > 0.0f ? pos_w : neg_w);
+          }
+        }
+      }
+    } else {
+      for (int p = 0; p < 2; ++p)
+        s.cfr(0, p, 0, t, cfg.iterations, s.compact_range_[1 - p].data(), root_v.data());
+    }
   }
   // Playing needs only the average strategy; drop the rest (cached solutions add up).
-  for (auto* v : {&s.regret_, &s.sigma_}) std::vector<float>().swap(*v);
-  std::vector<std::vector<float>>().swap(s.val_);
-  std::vector<std::vector<float>>().swap(s.reach_);
+  for (auto* v : {&s.regret_, &s.sigma_buf_, &s.val_buf_, &s.reach_buf_})
+    std::vector<float>().swap(*v);
+  std::vector<double>().swap(s.pos_cum_);
+  std::vector<int>().swap(s.last_disc_iter_);
   return s;
 }
 
 void RiverSolution::build(const HandState& st, int raises, const std::vector<Action>& path, size_t depth,
                           bool on_path, const RiverSolverConfig& cfg) {
+  max_depth_ = std::max(max_depth_, static_cast<int>(depth));
   const int id = static_cast<int>(nodes_.size());
   nodes_.emplace_back();
   nodes_[id].contrib[0] = st.committed(Seat::BigBlind);
@@ -135,6 +204,7 @@ void RiverSolution::build(const HandState& st, int raises, const std::vector<Act
     acts.push_back(path[depth]);
     has_off_tree_ = true;
   }
+  max_actions_ = std::max(max_actions_, acts.size());
   nodes_[id].actions = acts;
   for (const Action& a : acts) {
     HandState next = st;
@@ -163,106 +233,144 @@ void RiverSolution::current_strategy(int n, float* out) const {
   const int m = static_cast<int>(num_active_);
   const float* r = &regret_[nodes_[n].offset];
   float sum[kNumCombos];
-  for (int h = 0; h < m; ++h) sum[h] = 0;
-  for (size_t a = 0; a < na; ++a)
-    for (int h = 0; h < m; ++h) sum[h] += std::max(0.0f, r[a * m + h]);
+  float inv[kNumCombos];
+  std::fill(sum, sum + m, 0.0f);
+  for (size_t a = 0; a < na; ++a) {
+    const float* ra = r + a * m;
+    float* oa = out + a * m;
+    for (int h = 0; h < m; ++h) {
+      const float p = ra[h] > 0.0f ? ra[h] : 0.0f;
+      oa[h] = p;
+      sum[h] += p;
+    }
+  }
+  for (int h = 0; h < m; ++h) inv[h] = sum[h] > 0.0f ? 1.0f / sum[h] : 0.0f;
   const float uniform = 1.0f / static_cast<float>(na);
-  for (size_t a = 0; a < na; ++a)
-    for (int h = 0; h < m; ++h)
-      out[a * m + h] = sum[h] > 0 ? std::max(0.0f, r[a * m + h]) / sum[h] : uniform;
+  for (size_t a = 0; a < na; ++a) {
+    float* oa = out + a * m;
+    for (int h = 0; h < m; ++h) oa[h] = sum[h] > 0.0f ? oa[h] * inv[h] : uniform;
+  }
 }
 
 void RiverSolution::terminal(int n, int p, const float* opp_reach, float* v) const {
   const auto& node = nodes_[n];
   const int m = static_cast<int>(num_active_);
-  std::fill(v, v + m, 0.0f);
-  bool any_reach = false;
-  for (int k = 0; k < m; ++k) {
-    if (opp_reach[k] > 0.0f) {
-      any_reach = true;
-      break;
-    }
-  }
-  if (!any_reach) return;
   if (node.folder >= 0) {
-    Blockers b;
-    for (int k = 0; k < m; ++k) b.add(active_c0_[k], active_c1_[k], opp_reach[k]);
-    const double pay = node.folder == p ? -node.contrib[p] : node.contrib[1 - p];
+    BlockersF b;
+    for (int k = 0; k < m; ++k) {
+      const float w = opp_reach[k];
+      if (w > 0.0f) b.add(active_c0_[k], active_c1_[k], w);
+    }
+    if (b.total <= 0.0f) {
+      std::fill(v, v + m, 0.0f);
+      return;
+    }
+    const float pay = static_cast<float>(node.folder == p ? -node.contrib[p] : node.contrib[1 - p]);
     for (int k = 0; k < m; ++k)
-      v[k] = static_cast<float>(pay * b.compatible(active_c0_[k], active_c1_[k], opp_reach[k]));
+      v[k] = pay * b.compatible(active_c0_[k], active_c1_[k], opp_reach[k]);
     return;
   }
-  // Showdown: contributions are equal. Single-pass sweep using below/tied/total_all.
-  const double pay = node.contrib[p];
-  Blockers total_all;
+  // Showdown: contributions are equal. Single-pass U-trick sweep over precomputed rank groups.
+  BlockersF total_all;
   for (int i = 0; i < m; ++i) {
-    if (opp_reach[i] > 0.0f) total_all.add(active_c0_[i], active_c1_[i], opp_reach[i]);
+    const float w = opp_reach[i];
+    if (w > 0.0f) total_all.add(active_c0_[i], active_c1_[i], w);
   }
-  Blockers below;
-  for (int i = 0; i < m;) {
-    int j = i;
-    while (j < m && active_rank_[j] == active_rank_[i]) ++j;
-    Blockers tied;
+  if (total_all.total <= 0.0f) {
+    std::fill(v, v + m, 0.0f);
+    return;
+  }
+  const float pay = static_cast<float>(node.contrib[p]);
+  BlockersF U;
+  U.total = -total_all.total;
+  for (int c = 0; c < 52; ++c) U.card[c] = -total_all.card[c];
+  const int ng = static_cast<int>(rank_groups_.size()) - 1;
+  for (int g = 0; g < ng; ++g) {
+    const int i = rank_groups_[g];
+    const int j = rank_groups_[g + 1];
     for (int q = i; q < j; ++q) {
-      if (opp_reach[q] > 0.0f) tied.add(active_c0_[q], active_c1_[q], opp_reach[q]);
+      const float w = opp_reach[q];
+      if (w > 0.0f) U.add(active_c0_[q], active_c1_[q], w);
     }
     for (int q = i; q < j; ++q) {
       const uint8_t c0 = active_c0_[q], c1 = active_c1_[q];
-      const double w_below = below.compatible(c0, c1, 0);
-      const double w_tied = tied.compatible(c0, c1, opp_reach[q]);
-      const double w_total = total_all.compatible(c0, c1, opp_reach[q]);
-      v[q] += static_cast<float>(pay * (2.0 * w_below + w_tied - w_total));
+      v[q] = pay * (U.total - U.card[c0] - U.card[c1]);
     }
     for (int q = i; q < j; ++q) {
-      if (opp_reach[q] > 0.0f) below.add(active_c0_[q], active_c1_[q], opp_reach[q]);
+      const float w = opp_reach[q];
+      if (w > 0.0f) U.add(active_c0_[q], active_c1_[q], w);
     }
-    i = j;
   }
 }
 
-void RiverSolution::cfr(int n, int p, const float* opp_reach, float pos_w, float neg_w, float strat_w) {
+void RiverSolution::cfr(int n, int p, int depth, int iter, int total_iters, const float* opp_reach,
+                        float* v_out) {
   const auto& node = nodes_[n];
-  float* v = val_[n].data();
-  if (node.player < 0) return terminal(n, p, opp_reach, v);
+  if (node.player < 0) return terminal(n, p, opp_reach, v_out);
   const size_t na = node.actions.size();
   const int m = static_cast<int>(num_active_);
-  float* sigma = &sigma_[node.offset];
-  current_strategy(n, sigma);
-  std::fill(v, v + m, 0.0f);
-  const int nchild = static_cast<int>(na);
+  float* sigma = &sigma_buf_[static_cast<size_t>(depth) * max_actions_ * m];
+
   if (node.player == p) {
-    for (int a = 0; a < nchild; ++a) cfr(node.children[a], p, opp_reach, pos_w, neg_w, strat_w);
-    for (size_t a = 0; a < na; ++a) {
-      const float* cv = val_[node.children[a]].data();
-      const float* sa = sigma + a * m;
-      for (int h = 0; h < m; ++h) v[h] += sa[h] * cv[h];
-    }
-    float* r = &regret_[node.offset];
-    for (size_t a = 0; a < na; ++a) {
-      const float* cv = val_[node.children[a]].data();
-      float* ra = r + a * m;
-      for (int h = 0; h < m; ++h) {
-        const float x = ra[h] + cv[h] - v[h];
-        ra[h] = x * (x > 0 ? pos_w : neg_w);
+    const int last = last_disc_iter_[n];
+    if (last < iter - 1) {
+      const int delta = (iter - 1) - last;
+      const float pos_catch = static_cast<float>(pos_cum_[iter - 1] / pos_cum_[last]);
+      const float neg_catch = delta >= 64 ? 0.0f : std::ldexp(1.0f, -delta);
+      float* r = &regret_[node.offset];
+      const size_t len = na * static_cast<size_t>(m);
+      for (size_t idx = 0; idx < len; ++idx) {
+        const float x = r[idx];
+        r[idx] = x * (x > 0.0f ? pos_catch : neg_catch);
       }
     }
+    current_strategy(n, sigma);
+    std::fill(v_out, v_out + m, 0.0f);
+    float* val_base = &val_buf_[static_cast<size_t>(depth) * max_actions_ * m];
+    for (size_t a = 0; a < na; ++a) {
+      cfr(node.children[a], p, depth + 1, iter, total_iters, opp_reach, val_base + a * m);
+    }
+    for (size_t a = 0; a < na; ++a) {
+      const float* cv = val_base + a * m;
+      const float* sa = sigma + a * m;
+      for (int h = 0; h < m; ++h) v_out[h] += sa[h] * cv[h];
+    }
+    const float pos_w = static_cast<float>(pos_cum_[iter] / pos_cum_[iter - 1]);
+    const float neg_w = 0.5f;
+    float* r = &regret_[node.offset];
+    for (size_t a = 0; a < na; ++a) {
+      const float* cv = val_base + a * m;
+      float* ra = r + a * m;
+      for (int h = 0; h < m; ++h) {
+        const float x = ra[h] + cv[h] - v_out[h];
+        ra[h] = x * (x > 0.0f ? pos_w : neg_w);
+      }
+    }
+    last_disc_iter_[n] = iter;
     return;
   }
+
+  current_strategy(n, sigma);
+  std::fill(v_out, v_out + m, 0.0f);
+  const float iter_w =
+      static_cast<float>((static_cast<double>(iter) * iter) /
+                         (static_cast<double>(total_iters + 1) * (total_iters + 1)));
   float* ss = &strat_sum_[node.offset];
-  for (size_t a = 0; a < na; ++a) {  // each child's opponent reach lives in its own slot
+  float* cr = &reach_buf_[static_cast<size_t>(depth + 1) * m];
+  float* cv = &val_buf_[static_cast<size_t>(depth) * max_actions_ * m];
+  for (size_t a = 0; a < na; ++a) {
     const float* sa = sigma + a * m;
     float* sb = ss + a * m;
-    float* reach = reach_[node.children[a]].data();
+    bool any = false;
     for (int h = 0; h < m; ++h) {
-      reach[h] = opp_reach[h] * sa[h];
-      sb[h] = (sb[h] + reach[h]) * strat_w;
+      const float r = opp_reach[h] * sa[h];
+      cr[h] = r;
+      sb[h] += iter_w * r;
+      any |= (r > 0.0f);
     }
-  }
-  for (int a = 0; a < nchild; ++a)
-    cfr(node.children[a], p, reach_[node.children[a]].data(), pos_w, neg_w, strat_w);
-  for (size_t a = 0; a < na; ++a) {
-    const float* cv = val_[node.children[a]].data();
-    for (int h = 0; h < m; ++h) v[h] += cv[h];
+    if (!any) continue;
+    cfr(node.children[a], p, depth + 1, iter, total_iters, cr, cv);
+    for (int h = 0; h < m; ++h) v_out[h] += cv[h];
   }
 }
 

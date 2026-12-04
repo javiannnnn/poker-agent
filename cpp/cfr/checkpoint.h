@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
@@ -11,18 +12,52 @@
 
 namespace pk {
 
+// Read-only quantized average strategy table (uint16_t per infoset-action) loaded directly
+// from a checkpoint without allocating or reading regret arrays.
+class StrategyTable {
+ public:
+  uint64_t iteration() const { return iteration_; }
+  size_t num_infoset_actions() const { return probs_.size(); }
+  size_t memory_bytes() const { return probs_.size() * sizeof(uint16_t); }
+
+  void average_strategy_into(uint32_t node, uint16_t bucket, float* out) const;
+  std::vector<float> average_strategy(uint32_t node, uint16_t bucket) const;
+
+ private:
+  friend StrategyTable load_strategy_table(const std::filesystem::path& file,
+                                           const BettingTree& tree,
+                                           const std::array<int, 4>& num_buckets,
+                                           const std::string& abstraction_meta);
+  uint64_t iteration_ = 0;
+  std::array<int, 4> num_buckets_{};
+  std::array<std::array<size_t, 2>, 4> street_actions_{};
+  std::array<std::array<size_t, 2>, 4> street_base_{};
+  std::vector<uint32_t> local_offset_;
+  std::vector<uint8_t> node_street_;
+  std::vector<uint8_t> node_player_;
+  std::vector<uint8_t> num_actions_;
+  std::vector<uint16_t> probs_;
+};
+
+StrategyTable load_strategy_table(const std::filesystem::path& file, const BettingTree& tree,
+                                  const std::array<int, 4>& num_buckets,
+                                  const std::string& abstraction_meta);
+
 struct CheckpointSnapshot {
   uint64_t iteration = 0;
   uint64_t discounts = 0;
+  uint32_t hi_sum_shift = 0;
+  uint32_t lo_sum_shift = 0;
   std::vector<std::string> rng_states;
   std::vector<int64_t> hi_regrets;
 };
 
 CheckpointSnapshot capture_snapshot(const MccfrTrainer& trainer);
 
-// Binary checkpoint: magic PKCFR003, tree fingerprint, abstraction meta text,
-// iteration, discounts, per-thread RNG states, split regrets (int64 hi / int32 lo),
-// and uint64 strategy sums (bucket-major). Written to <file>.tmp then renamed.
+// Binary checkpoint: magic PKCFR004, tree fingerprint, abstraction meta text,
+// iteration, discounts, packed (hi_sum_shift << 32 | lo_sum_shift), per-thread RNG states,
+// split regrets (int64 hi / int32 lo), and split strategy sums (uint64 hi / uint32 lo) in
+// player-split bucket-major order. Written to <file>.tmp then renamed.
 void save_checkpoint(const std::filesystem::path& file, const MccfrTrainer& trainer,
                      const BettingTree& tree, const std::string& abstraction_meta);
 
@@ -32,8 +67,8 @@ bool save_checkpoint_streaming(const std::filesystem::path& file, const Checkpoi
                                const std::atomic<bool>* cancel = nullptr);
 
 // Throws std::runtime_error on bad magic, different tree/abstraction, size mismatch or
-// truncation; on any failure the trainer is left unchanged. Reads v1, v2 and v3 files
-// (v1/v2 node-major float/double tables are transposed automatically on load).
+// truncation; on any failure the trainer is left unchanged. Reads v1, v2, v3 and v4 files
+// (v1/v2 node-major and v3 mixed-player tables are transposed automatically on load).
 void load_checkpoint(const std::filesystem::path& file, MccfrTrainer& trainer,
                      const BettingTree& tree, const std::string& abstraction_meta);
 

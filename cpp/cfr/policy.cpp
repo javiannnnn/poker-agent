@@ -3,13 +3,12 @@
 #include <algorithm>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 
 #include "abstraction/card_abstraction.h"
 #include "cfr/checkpoint.h"
-#include "cfr/dealer.h"
-#include "cfr/mccfr.h"
 
 namespace pk {
 namespace fs = std::filesystem;
@@ -78,6 +77,43 @@ void purify_probs(float* probs, int n, float threshold) {
   }
 }
 
+std::shared_ptr<const CardAbstraction> cached_abstraction(const fs::path& dir) {
+  static std::mutex mu;
+  static std::map<std::string, std::weak_ptr<const CardAbstraction>> cache;
+  std::error_code ec;
+  const fs::path canon = fs::weakly_canonical(dir, ec);
+  const std::string key = ec ? dir.lexically_normal().string() : canon.string();
+  std::lock_guard<std::mutex> lock(mu);
+  if (auto sp = cache[key].lock()) return sp;
+  auto sp = std::make_shared<const CardAbstraction>(CardAbstraction::load(dir));
+  cache[key] = sp;
+  return sp;
+}
+
+std::string betting_key(const BettingAbstraction& ba) {
+  std::ostringstream ss;
+  ss << ba.name << '|';
+  for (int s = 0; s < 4; ++s) {
+    ss << ba.max_raises[s] << ':';
+    for (double f : ba.first_bet[s]) ss << f << ',';
+    ss << ';';
+    for (double f : ba.raise[s]) ss << f << ',';
+    ss << '/';
+  }
+  return ss.str();
+}
+
+std::shared_ptr<const BettingTree> cached_tree(const BettingAbstraction& ba) {
+  static std::mutex mu;
+  static std::map<std::string, std::weak_ptr<const BettingTree>> cache;
+  const std::string key = betting_key(ba);
+  std::lock_guard<std::mutex> lock(mu);
+  if (auto sp = cache[key].lock()) return sp;
+  auto sp = std::make_shared<const BettingTree>(BettingTree::build(ba));
+  cache[key] = sp;
+  return sp;
+}
+
 }  // namespace
 
 double translate_low_prob(double A, double B, double x) {
@@ -87,24 +123,23 @@ double translate_low_prob(double A, double B, double x) {
 }
 
 struct BlueprintPolicy::Impl {
-  CardAbstraction ca;
-  HunlDealer dealer;
-  BettingTree tree;
-  MccfrTrainer trainer;
+  std::shared_ptr<const CardAbstraction> ca;
+  std::shared_ptr<const BettingTree> tree;
+  StrategyTable table;
 
-  Impl(CardAbstraction a, const BettingAbstraction& ba)
-      : ca(std::move(a)), dealer(HunlDealer::from_abstraction(ca)), tree(BettingTree::build(ba)),
-        trainer(tree, dealer, MccfrConfig{}) {}
+  Impl(std::shared_ptr<const CardAbstraction> a, std::shared_ptr<const BettingTree> t,
+       StrategyTable tbl)
+      : ca(std::move(a)), tree(std::move(t)), table(std::move(tbl)) {}
 
   // Index of the tree child at node n (tree state ts) that real action `a` (in real
   // state rs) maps to.
   int map_child(uint32_t n, const HandState& ts, const HandState& rs, const Action& a) const {
-    const Node& node = tree.node(n);
+    const Node& node = tree->node(n);
     int passive_i = -1, fold_i = -1;
     std::vector<std::pair<double, int>> bets;  // (fraction in tree state, child index)
     int allin_i = -1;
     for (int i = 0; i < node.num_actions; ++i) {
-      const Action& t = tree.action(n, i);
+      const Action& t = tree->action(n, i);
       if (t.kind == Action::Fold) fold_i = i;
       else if (t.kind == Action::Check || t.kind == Action::Call) passive_i = i;
       else {
@@ -133,11 +168,11 @@ struct BlueprintPolicy::Impl {
   // Real-game action each tree child of node n (tree state ts) is played as in `real`.
   // Depends only on the betting state, not the cards.
   std::vector<Action> real_actions(uint32_t n, const HandState& ts, const HandState& real) const {
-    const Node& node = tree.node(n);
+    const Node& node = tree->node(n);
     const LegalActions la = real.legal();
     std::vector<Action> out;
     for (int i = 0; i < node.num_actions; ++i) {
-      const Action& t = tree.action(n, i);
+      const Action& t = tree->action(n, i);
       Action r = passive(real);
       if (t.kind == Action::Fold && la.fold) r = {Action::Fold};
       else if (t.kind == Action::Bet && la.bet)
@@ -151,14 +186,14 @@ struct BlueprintPolicy::Impl {
 
   // Replays the real history; returns (node, tree state at node).
   std::pair<uint32_t, HandState> locate(const HandState& real) const {
-    uint32_t n = tree.root();
+    uint32_t n = tree->root();
     HandState ts, rs;
     for (const Action& a : history(real)) {
-      if (tree.node(n).player == -1) break;
+      if (tree->node(n).player == -1) break;
       const int i = map_child(n, ts, rs, a);
-      ts.apply(tree.action(n, i));
+      ts.apply(tree->action(n, i));
       rs.apply(a);
-      n = tree.child(n, i);
+      n = tree->child(n, i);
     }
     return {n, ts};
   }
@@ -170,29 +205,32 @@ BlueprintPolicy::~BlueprintPolicy() = default;
 
 BlueprintPolicy BlueprintPolicy::load(const fs::path& blueprint_dir, const fs::path& abstraction_dir,
                                       const BettingAbstraction& betting) {
-  auto impl = std::make_unique<Impl>(CardAbstraction::load(abstraction_dir), betting);
-  load_checkpoint(blueprint_dir / "checkpoint.bin", impl->trainer, impl->tree,
-                  read_file(abstraction_dir / "meta.json"));
-  impl->trainer.release_regrets();  // playing only needs the average strategy
+  auto ca = cached_abstraction(abstraction_dir);
+  auto tree = cached_tree(betting);
+  const std::array<int, 4> nb = {ca->num_buckets(0), ca->num_buckets(1), ca->num_buckets(2),
+                                 ca->num_buckets(3)};
+  StrategyTable tbl = load_strategy_table(blueprint_dir / "checkpoint.bin", *tree, nb,
+                                          read_file(abstraction_dir / "meta.json"));
+  auto impl = std::make_unique<Impl>(std::move(ca), std::move(tree), std::move(tbl));
   return BlueprintPolicy(std::move(impl));
 }
 
 uint32_t BlueprintPolicy::locate(const HandState& real) const { return impl_->locate(real).first; }
 
-size_t BlueprintPolicy::strategy_bytes() const { return impl_->trainer.memory_bytes(); }
+size_t BlueprintPolicy::strategy_bytes() const { return impl_->table.memory_bytes(); }
 
-const Node& BlueprintPolicy::node(uint32_t n) const { return impl_->tree.node(n); }
+const Node& BlueprintPolicy::node(uint32_t n) const { return impl_->tree->node(n); }
 
 std::vector<std::pair<Action, float>> BlueprintPolicy::action_probs(const HandState& real,
                                                                     const Card hole[2],
                                                                     const Card* board) const {
   if (real.is_terminal()) throw std::invalid_argument("hand is over");
   const auto [n, ts] = impl_->locate(real);
-  const Node& node = impl_->tree.node(n);
+  const Node& node = impl_->tree->node(n);
   const std::vector<std::pair<Action, float>> fallback = {{passive(real), 1.0f}};
   if (node.player == -1 || node.street != real.street()) return fallback;
 
-  const auto strat = impl_->trainer.average_strategy(n, impl_->ca.bucket(node.street, hole, board));
+  const auto strat = impl_->table.average_strategy(n, impl_->ca->bucket(node.street, hole, board));
   const std::vector<Action> mapped = impl_->real_actions(n, ts, real);
   std::map<std::string, std::pair<Action, float>> merged;
   for (int i = 0; i < node.num_actions; ++i) {
@@ -226,7 +264,7 @@ std::vector<float> BlueprintPolicy::range_probs(const HandState& real, const Car
   CardMask used = 0;
   for (int i = 0; i < nb; ++i) used |= card_bit(board[i]);
   const auto [n, ts] = impl_->locate(real);
-  const Node& node = impl_->tree.node(n);
+  const Node& node = impl_->tree->node(n);
   const std::string want = a.str();
   std::vector<float> out(kNumCombos, 0.0f);
   const bool fallback = node.player == -1 || node.street != real.street();
@@ -254,10 +292,12 @@ std::vector<float> BlueprintPolicy::range_probs(const HandState& real, const Car
   const int target_g = want_it->second;
 
   std::vector<float> group_probs(ng);
+  std::vector<float> strat(node.num_actions);
   for (int k = 0; k < kNumCombos; ++k) {
     const Combo& c = combos()[k];
     if (used & (card_bit(c.c[0]) | card_bit(c.c[1]))) continue;
-    const auto strat = impl_->trainer.average_strategy(n, impl_->ca.bucket(node.street, c.c, board));
+    impl_->table.average_strategy_into(n, impl_->ca->bucket_unchecked(node.street, c.c, board),
+                                       strat.data());
     std::fill(group_probs.begin(), group_probs.end(), 0.0f);
     float total = 0.0f;
     for (int i = 0; i < node.num_actions; ++i) {
@@ -284,21 +324,70 @@ std::vector<float> BlueprintPolicy::translated_range_probs(const HandState& real
   CardMask used = 0;
   for (int i = 0; i < nb; ++i) used |= card_bit(board[i]);
   const auto [n, ts] = impl_->locate(real);
-  const Node& node = impl_->tree.node(n);
+  const Node& node = impl_->tree->node(n);
   const bool fallback = node.player == -1 || node.street != real.street();
-  if (fallback) return range_probs(real, board, a);
+  const std::string want = a.str();
+  if (fallback) {
+    std::vector<float> out(kNumCombos, 0.0f);
+    if (passive(real).str() == want) {
+      for (int k = 0; k < kNumCombos; ++k) {
+        const Combo& c = combos()[k];
+        if (!(used & (card_bit(c.c[0]) | card_bit(c.c[1])))) out[k] = 1.0f;
+      }
+    }
+    return out;
+  }
 
   const std::vector<Action> mapped = impl_->real_actions(n, ts, real);
-  const std::string want = a.str();
+  bool on_tree = false;
   for (int i = 0; i < node.num_actions; ++i) {
-    if (mapped[i].str() == want) return range_probs(real, board, a);
+    if (mapped[i].str() == want) {
+      on_tree = true;
+      break;
+    }
+  }
+  if (on_tree) {
+    std::map<std::string, int> group_id;
+    std::vector<int> action_group(node.num_actions);
+    for (int i = 0; i < node.num_actions; ++i) {
+      const std::string s = mapped[i].str();
+      auto [it, inserted] = group_id.emplace(s, static_cast<int>(group_id.size()));
+      action_group[i] = it->second;
+    }
+    const int ng = static_cast<int>(group_id.size());
+    const int target_g = group_id.at(want);
+    const bool passive_wanted = passive(real).str() == want;
+    std::vector<float> out(kNumCombos, 0.0f);
+    std::vector<float> group_probs(ng);
+    std::vector<float> strat(node.num_actions);
+    for (int k = 0; k < kNumCombos; ++k) {
+      const Combo& c = combos()[k];
+      if (used & (card_bit(c.c[0]) | card_bit(c.c[1]))) continue;
+      impl_->table.average_strategy_into(n, impl_->ca->bucket_unchecked(node.street, c.c, board),
+                                         strat.data());
+      std::fill(group_probs.begin(), group_probs.end(), 0.0f);
+      float total = 0.0f;
+      for (int i = 0; i < node.num_actions; ++i) {
+        group_probs[action_group[i]] += strat[i];
+        total += strat[i];
+      }
+      if (total > 0.0f) {
+        const float inv = 1.0f / total;
+        for (int g = 0; g < ng; ++g) group_probs[g] *= inv;
+        purify_probs(group_probs.data(), ng, purify_threshold_);
+        out[k] = group_probs[target_g];
+      } else {
+        out[k] = passive_wanted ? 1.0f : 0.0f;
+      }
+    }
+    return out;
   }
   if (a.kind != Action::Bet) return std::vector<float>(kNumCombos, 0.0f);
 
   int passive_i = -1, allin_i = -1;
   std::vector<std::pair<double, int>> bets;
   for (int i = 0; i < node.num_actions; ++i) {
-    const Action& t = impl_->tree.action(n, i);
+    const Action& t = impl_->tree->action(n, i);
     if (t.kind == Action::Check || t.kind == Action::Call) {
       passive_i = i;
     } else if (t.kind == Action::Bet) {
@@ -342,10 +431,12 @@ std::vector<float> BlueprintPolicy::translated_range_probs(const HandState& real
   }
 
   std::vector<float> out(kNumCombos, 0.0f);
+  std::vector<float> strat(node.num_actions);
   for (int k = 0; k < kNumCombos; ++k) {
     const Combo& c = combos()[k];
     if (used & (card_bit(c.c[0]) | card_bit(c.c[1]))) continue;
-    auto strat = impl_->trainer.average_strategy(n, impl_->ca.bucket(node.street, c.c, board));
+    impl_->table.average_strategy_into(n, impl_->ca->bucket_unchecked(node.street, c.c, board),
+                                       strat.data());
     purify_probs(strat.data(), node.num_actions, purify_threshold_);
     out[k] = wa * strat[ia] + (ib >= 0 ? wb * strat[ib] : 0.0f);
   }
@@ -366,16 +457,16 @@ BlueprintInspection BlueprintPolicy::inspect(const HandState& real, const Card h
   if (real.is_terminal()) throw std::invalid_argument("hand is over");
   BlueprintInspection res;
 
-  uint32_t n = impl_->tree.root();
+  uint32_t n = impl_->tree->root();
   HandState ts, rs;
   for (const Action& a : history(real)) {
-    if (impl_->tree.node(n).player == -1) break;
-    const Node& node = impl_->tree.node(n);
+    if (impl_->tree->node(n).player == -1) break;
+    const Node& node = impl_->tree->node(n);
     if (a.kind == Action::Bet) {
       std::vector<std::pair<double, int>> bets;
       int allin_i = -1;
       for (int i = 0; i < node.num_actions; ++i) {
-        const Action& t = impl_->tree.action(n, i);
+        const Action& t = impl_->tree->action(n, i);
         if (t.kind == Action::Bet) {
           bets.emplace_back(fraction_of(ts, t.to), i);
           if (t.to == ts.legal().max_to) allin_i = i;
@@ -414,16 +505,16 @@ BlueprintInspection BlueprintPolicy::inspect(const HandState& real, const Card h
       }
     }
     const int i = impl_->map_child(n, ts, rs, a);
-    ts.apply(impl_->tree.action(n, i));
+    ts.apply(impl_->tree->action(n, i));
     rs.apply(a);
-    n = impl_->tree.child(n, i);
+    n = impl_->tree->child(n, i);
   }
 
-  const Node& node = impl_->tree.node(n);
+  const Node& node = impl_->tree->node(n);
   res.node_id = n;
   res.fallback = (node.player == -1 || node.street != real.street());
-  res.num_buckets = impl_->ca.num_buckets(real.street());
-  res.bucket_id = impl_->ca.bucket(real.street(), hole, board);
+  res.num_buckets = impl_->ca->num_buckets(real.street());
+  res.bucket_id = impl_->ca->bucket(real.street(), hole, board);
 
   const std::vector<std::pair<Action, float>> fallback = {{passive(real), 1.0f}};
   if (res.fallback) {
@@ -432,7 +523,7 @@ BlueprintInspection BlueprintPolicy::inspect(const HandState& real, const Card h
     return res;
   }
 
-  const auto strat = impl_->trainer.average_strategy(n, res.bucket_id);
+  const auto strat = impl_->table.average_strategy(n, res.bucket_id);
   const std::vector<Action> mapped = impl_->real_actions(n, ts, real);
   std::map<std::string, std::pair<Action, float>> merged;
   for (int i = 0; i < node.num_actions; ++i) {
@@ -571,8 +662,18 @@ std::vector<ActionRolloutStats> BlueprintPolicy::rollout_action_evs(
 }
 
 uint16_t BlueprintPolicy::river_bucket(const Card hole[2], const Card board[5]) const {
-  return impl_->ca.bucket(3, hole, board);
+  return impl_->ca->bucket(3, hole, board);
 }
+
+uint16_t BlueprintPolicy::river_bucket_unchecked(const Card hole[2], const Card board[5]) const {
+  return impl_->ca->bucket_unchecked(3, hole, board);
+}
+
+uint16_t BlueprintPolicy::turn_bucket_unchecked(const Card hole[2], const Card board[4]) const {
+  return impl_->ca->bucket_unchecked(2, hole, board);
+}
+
+const void* BlueprintPolicy::abstraction_identity() const { return impl_->ca.get(); }
 
 std::vector<BlueprintRiverNode> BlueprintPolicy::river_subtree(const HandState& real) const {
   if (real.street() != 3 || real.is_terminal())
@@ -589,7 +690,7 @@ std::vector<BlueprintRiverNode> BlueprintPolicy::river_subtree(const HandState& 
         nodes[id].folder = rs_cur.committed(Seat::BigBlind) < rs_cur.committed(Seat::SmallBlind) ? 0 : 1;
       return id;
     }
-    const Node& bnode = impl_->tree.node(bp_n);
+    const Node& bnode = impl_->tree->node(bp_n);
     if (bnode.player == -1 || bnode.street != 3) {
       while (!rs_cur.is_terminal()) rs_cur.apply(passive(rs_cur));
       nodes[id].contrib[0] = rs_cur.committed(Seat::BigBlind);
@@ -602,13 +703,61 @@ std::vector<BlueprintRiverNode> BlueprintPolicy::river_subtree(const HandState& 
     nodes[id].bp_node = bp_n;
     const std::vector<Action> mapped = impl_->real_actions(bp_n, ts_cur, rs_cur);
     nodes[id].children.reserve(bnode.num_actions);
+    nodes[id].action_kinds.reserve(bnode.num_actions);
     for (int i = 0; i < bnode.num_actions; ++i) {
       HandState ts_next = ts_cur;
-      ts_next.apply(impl_->tree.action(bp_n, i));
+      const Action& ta = impl_->tree->action(bp_n, i);
+      ts_next.apply(ta);
       HandState rs_next = rs_cur;
       rs_next.apply(mapped[i]);
-      const int child = self(self, impl_->tree.child(bp_n, i), ts_next, std::move(rs_next));
+      const int child = self(self, impl_->tree->child(bp_n, i), ts_next, std::move(rs_next));
       nodes[id].children.push_back(child);
+      nodes[id].action_kinds.push_back(ta.kind);
+    }
+    return id;
+  };
+  build(build, root_n, root_ts, real);
+  return nodes;
+}
+
+std::vector<BlueprintRiverNode> BlueprintPolicy::turn_subtree(const HandState& real) const {
+  if (real.street() != 2 || real.is_terminal())
+    throw std::invalid_argument("turn_subtree requires a live turn state");
+  const auto [root_n, root_ts] = impl_->locate(real);
+  std::vector<BlueprintRiverNode> nodes;
+  auto build = [&](auto& self, uint32_t bp_n, const HandState& ts_cur, HandState rs_cur) -> int {
+    const int id = static_cast<int>(nodes.size());
+    nodes.emplace_back();
+    if (rs_cur.is_terminal()) {
+      nodes[id].contrib[0] = rs_cur.committed(Seat::BigBlind);
+      nodes[id].contrib[1] = rs_cur.committed(Seat::SmallBlind);
+      if (rs_cur.ended_by_fold())
+        nodes[id].folder = rs_cur.committed(Seat::BigBlind) < rs_cur.committed(Seat::SmallBlind) ? 0 : 1;
+      return id;
+    }
+    const Node& bnode = impl_->tree->node(bp_n);
+    if (bnode.player == -1 || bnode.street != 2 || rs_cur.street() != 2) {
+      while (!rs_cur.is_terminal()) rs_cur.apply(passive(rs_cur));
+      nodes[id].contrib[0] = rs_cur.committed(Seat::BigBlind);
+      nodes[id].contrib[1] = rs_cur.committed(Seat::SmallBlind);
+      return id;
+    }
+    nodes[id].contrib[0] = rs_cur.committed(Seat::BigBlind);
+    nodes[id].contrib[1] = rs_cur.committed(Seat::SmallBlind);
+    nodes[id].player = static_cast<int>(rs_cur.to_act());
+    nodes[id].bp_node = bp_n;
+    const std::vector<Action> mapped = impl_->real_actions(bp_n, ts_cur, rs_cur);
+    nodes[id].children.reserve(bnode.num_actions);
+    nodes[id].action_kinds.reserve(bnode.num_actions);
+    for (int i = 0; i < bnode.num_actions; ++i) {
+      HandState ts_next = ts_cur;
+      const Action& ta = impl_->tree->action(bp_n, i);
+      ts_next.apply(ta);
+      HandState rs_next = rs_cur;
+      rs_next.apply(mapped[i]);
+      const int child = self(self, impl_->tree->child(bp_n, i), ts_next, std::move(rs_next));
+      nodes[id].children.push_back(child);
+      nodes[id].action_kinds.push_back(ta.kind);
     }
     return id;
   };
@@ -617,8 +766,8 @@ std::vector<BlueprintRiverNode> BlueprintPolicy::river_subtree(const HandState& 
 }
 
 void BlueprintPolicy::average_strategy_into(uint32_t bp_node, uint16_t bucket, float* out) const {
-  impl_->trainer.average_strategy_into(bp_node, bucket, out);
-  purify_probs(out, impl_->tree.node(bp_node).num_actions, purify_threshold_);
+  impl_->table.average_strategy_into(bp_node, bucket, out);
+  purify_probs(out, impl_->tree->node(bp_node).num_actions, purify_threshold_);
 }
 
 }  // namespace pk
